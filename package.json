@@ -1,0 +1,59 @@
+{
+  "name": "agentenv",
+  "version": "0.1.0",
+  "description": "rbenv for AI agent accounts: pick which Claude Code or Codex account runs, per folder or per shell, without touching your normal setup.",
+  "keywords": [
+    "claude",
+    "claude-code",
+    "codex",
+    "ai",
+    "agents",
+    "accounts",
+    "profiles",
+    "rbenv",
+    "cli"
+  ],
+  "license": "MIT",
+  "author": "The Handoff contributors",
+  "type": "module",
+  "bin": {
+    "agentenv": "dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/chmod-bin.js",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write .",
+    "test": "vitest run",
+    "check": "tsc -p tsconfig.json && eslint . && prettier --check . && vitest run",
+    "smoke": "sh scripts/smoke.sh"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.2",
+    "eslint": "10.15.0",
+    "prettier": "3.10.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.72.2",
+    "vitest": "4.1.12"
+  }
+}
