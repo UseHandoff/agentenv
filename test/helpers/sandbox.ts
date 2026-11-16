@@ -144,6 +144,10 @@ export async function sandbox(opts: { tools?: Array<'claude' | 'codex'> } = {}):
       child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
       child.on('error', reject);
       child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
+      // A command that exits before reading its input (e.g. a shim failing fast) closes the pipe; that's not a test error.
+      child.stdin.on('error', (e: NodeJS.ErrnoException) => {
+        if (e.code !== 'EPIPE' && e.code !== 'EOF') reject(e);
+      });
       child.stdin.end(o.input ?? '');
     });
 

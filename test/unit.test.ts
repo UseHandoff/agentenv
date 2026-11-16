@@ -299,13 +299,13 @@ describe('rename', () => {
     const c = config();
     c.profiles.mine = { adopted: true, tools: { claude: { dir: '/u/.claude-mine', isolateConsoleProfiles: true } } };
     const before = planEnv(c, 'mine', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR;
-    expect(before).toBe(`${ROOT}/profiles/mine/anthropic`);
+    expect(before).toBe(path.join(ROOT, 'profiles', 'mine', 'anthropic'));
     renameProfile(c, 'mine', 'yours', { realRoot: ROOT });
     expect(planEnv(c, 'yours', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR).toBe(before);
     // Created profiles keep theirs next to the tool folder, whatever the name.
     renameProfile(c, 'iso', 'iso2', { realRoot: ROOT });
     expect(planEnv(c, 'iso2', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR).toBe(
-      `${ROOT}/profiles/iso/anthropic`,
+      path.join(ROOT, 'profiles', 'iso', 'anthropic'),
     );
   });
 });
