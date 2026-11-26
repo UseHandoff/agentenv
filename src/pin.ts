@@ -1,9 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { lstatOrUndefined } from './fsutil.js';
-import { isValidName } from './paths.js';
-import { sanitize } from './text.js';
+import { lstatOrUndefined } from './fsutil.ts';
+import { isValidName } from './paths.ts';
+import { sanitize } from './text.ts';
 
 /** The per-folder pin file. Data only: never sourced or executed. */
 export const PIN_FILE = '.agentenv';

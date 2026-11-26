@@ -1,178 +1,114 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import {
-  ensureRoot,
-  own,
-  profileOf,
-  readConfig,
-  realRoot,
-  rootFrom,
-  saveConfig,
-  type Config,
-  type ProfileConfig,
-  type ToolConfig,
-} from './config.js';
-import { optionalDirOf } from './env.js';
-import { AgentenvError, EXIT, type Warning } from './errors.js';
-import { ensureDir, lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.js';
-import { assertLabel, assertProfileName, assertShellSafePath, checkAdoptedPath, homeFrom, isInside } from './paths.js';
-import { managedVars, seedFiles, TOOL_IDS, TOOLS, type ToolId } from './tools.js';
-import type { Env } from './types.js';
-
-export interface Profile {
-  name: string;
-  label?: string;
-  adopted: boolean;
-  tools: Partial<Record<ToolId, ToolConfig>>;
-  keepEnv?: string[];
-}
+import { change } from './change.ts';
+import { AgentenvError, EXIT, type Warning } from './errors.ts';
+import { ensureDir, lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.ts';
+import type { ToolConfig } from './legacy.ts';
+import { assertLabel, assertProfileName, checkAdoptedPath, homeFrom, isInside } from './paths.ts';
+import type { Setup } from './setup-model.ts';
+import { entryPath, layoutOf, profilePath, profilesDir, writeProfileFile } from './store.ts';
+import { CREDENTIAL_ENV, managedVars, seedFiles, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import type { Env } from './types.ts';
 
 export interface ProfileChange {
-  profile: Profile;
-  config: Config;
+  /** Your setup after the change. */
+  setup: Setup;
   /** Folders created by this call. */
   created: string[];
   warnings: Warning[];
 }
 
-export function toProfile(name: string, p: ProfileConfig): Profile {
-  const out: Profile = { name, adopted: p.adopted === true, tools: { ...p.tools } };
-  if (p.label !== undefined) out.label = p.label;
-  if (p.keepEnv !== undefined) out.keepEnv = [...p.keepEnv];
-  return out;
-}
-
-/** Every folder registered to a profile other than `except`: tool folders and opt-in ones. */
-async function foldersInUse(
-  config: Config,
-  except: string,
-  root: string,
-): Promise<Array<{ profile: string; dir: string; real: string }>> {
-  const out: Array<{ profile: string; dir: string; real: string }> = [];
-  for (const [name, p] of Object.entries(config.profiles)) {
-    if (name === except) continue;
-    for (const id of TOOL_IDS) {
-      const tc = p.tools[id];
-      if (!tc) continue;
-      const dirs = [tc.dir];
-      for (const ov of TOOLS[id].optionalVars ?? [])
-        if (tc[ov.option] || tc[ov.dirKey] !== undefined) dirs.push(optionalDirOf(ov, tc, root, name));
-      for (const dir of dirs) out.push({ profile: name, dir, real: await realpathOrSelf(dir) });
-    }
-  }
-  return out;
-}
-
-/** The profile (other than `except`) whose folders are in, or hold, `base`. */
-async function ownerOf(base: string, inUse: Awaited<ReturnType<typeof foldersInUse>>): Promise<string | undefined> {
-  const real = await realpathOrSelf(base);
-  for (const u of inUse) {
-    for (const [a, b] of [
-      [u.dir, base],
-      [u.real, real],
-    ] as const) {
-      if (isInside(a, b) || isInside(b, a)) return u.profile;
-    }
-  }
-  return undefined;
+/**
+ * Refuses a name that is another profile's other name (an alias) or a held folder kept for another profile; returns
+ * whether `profiles/<name>/` is a held folder left by `remove` (reused, with a warning).
+ */
+async function claimName(s: Setup, root: string, name: string): Promise<boolean> {
+  const e = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+  const held = layoutOf(s)?.held[name];
+  if (held?.for !== undefined)
+    throw new AgentenvError(
+      'exists',
+      `profiles/${name} keeps folders for profile "${held.for}" (it is another name for it)`,
+      {
+        exitCode: EXIT.usage,
+        hint: 'use another name',
+      },
+    );
+  if (e?.aliasOf !== undefined)
+    throw new AgentenvError('exists', `"${name}" is another name for profile "${e.aliasOf}"`, {
+      exitCode: EXIT.usage,
+      hint: `use another name, or remove the other name first: agentenv remove ${name}`,
+    });
+  const st = await lstatOrUndefined(profilePath(root, name));
+  if (st && !st.isDirectory())
+    throw new AgentenvError('not-a-folder', `${profilePath(root, name)} is not a folder`, {
+      exitCode: EXIT.usage,
+      hint: 'run: agentenv doctor',
+    });
+  return held !== undefined;
 }
 
 /**
- * Creates a profile (or adds tools to one): `<root>/profiles/<name>/<tool>/`, mode 0700.
- * New Codex folders get a config.toml that keeps sign-ins in the folder. Nothing outside the root is written.
- * Two profiles never share a folder: when `<root>/profiles/<name>/` belongs to another profile
- * (after a `rename`, say), the new folders go in `<root>/profiles/<name>-2/` and so on.
+ * Creates a profile (or adds tools to one): `<root>/profiles/<name>/<tool>/`, mode 0700. New Codex folders get a
+ * config.toml that keeps sign-ins in the folder. Nothing outside the root is written. A held folder of that name left
+ * by `remove` is used again, with a warning (its sign-in may still be in it). `auth` sets how the tools named in this
+ * call sign in: "plan" (the default) removes their credential variables from the profile's `keep-env`; "api-key" lets
+ * them through. A tool the profile links to a folder elsewhere is left as it is.
  */
 export async function createProfile(
   name: string,
-  opts: { root?: string; env?: Env; label?: string; tools?: readonly ToolId[] } = {},
+  opts: { root?: string; env?: Env; label?: string; tools?: readonly ToolId[]; auth?: ToolConfig['auth'] } = {},
 ): Promise<ProfileChange> {
   assertProfileName(name);
   if (opts.label !== undefined) assertLabel(opts.label);
-  const root = rootFrom(opts);
-  await ensureRoot(root);
-  const rr = await realRoot(root);
-  const { config } = await readConfig(root);
   const warnings: Warning[] = [];
   const created: string[] = [];
-  const existing = profileOf(config, name);
-  const profile: ProfileConfig = existing ?? { tools: {} };
-  if (opts.label !== undefined) profile.label = opts.label;
   const tools = opts.tools && opts.tools.length > 0 ? opts.tools : TOOL_IDS;
-  const profilesDir = path.join(rr, 'profiles');
-  const inUse = await foldersInUse(config, name, rr);
-
-  // The folder that holds this profile's created tool folders.
-  let base: string | undefined;
-  for (const id of TOOL_IDS) {
-    const dir = profile.tools[id]?.dir;
-    if (dir && isInside(dir, profilesDir) && path.dirname(path.dirname(dir)) === profilesDir) base = path.dirname(dir);
-  }
-  if (base === undefined) {
-    base = path.join(profilesDir, name);
-    const owner = await ownerOf(base, inUse);
-    if (owner !== undefined) {
-      let n = 2;
-      while (
-        (await lstatOrUndefined(path.join(profilesDir, `${name}-${n}`))) ||
-        (await ownerOf(path.join(profilesDir, `${name}-${n}`), inUse))
-      )
-        n++;
-      const fresh = path.join(profilesDir, `${name}-${n}`);
-      warnings.push({
-        code: 'folder-taken',
-        message: `${base} belongs to profile "${owner}" (a renamed profile keeps its folders), so "${name}" gets ${fresh}`,
-      });
-      base = fresh;
-    }
-  }
-
-  for (const id of tools) {
-    const t = TOOLS[id];
-    const current = profile.tools[id];
-    const dir = current?.dir ?? path.join(base, t.folder);
-    assertShellSafePath(dir, `the ${t.bin} folder`);
-    const ours = isInside(dir, profilesDir);
-    if (current && !ours) continue; // adopted folder: never written to
-    if (!current) {
-      const owner = await ownerOf(dir, inUse);
-      if (owner !== undefined) {
-        throw new AgentenvError('folder-in-use', `profile "${owner}" already uses ${dir}`, {
-          exitCode: EXIT.usage,
-          hint: 'two profiles never share a folder; use another name',
-        });
+  const done = await change(
+    { ...(opts.root && { root: opts.root }), ...(opts.env && { env: opts.env }) },
+    async (s) => {
+      const root = s.root;
+      const reuse = await claimName(s, root, name);
+      const pdir = profilePath(root, name);
+      await ensureDir(profilesDir(root), 0o700);
+      await ensureDir(pdir, 0o700);
+      if (reuse) await fs.rm(path.join(pdir, 'held'), { force: true });
+      for (const id of tools) {
+        const t = TOOLS[id];
+        const at = entryPath(root, name, id);
+        const spelled = path.join(s.realRoot, 'profiles', name, t.folder);
+        const st = await lstatOrUndefined(at);
+        if (st?.isSymbolicLink()) continue; // a folder kept elsewhere: never written to
+        if (st && !st.isDirectory()) throw new AgentenvError('not-a-folder', `${at} exists and is not a folder`);
+        if (st) {
+          if (reuse)
+            warnings.push({
+              code: 'reused-folder',
+              message: `${spelled} already exists and belonged to no profile (left by a removed one). "${name}" uses it now, with any ${t.name} login still in it; to start fresh, run "agentenv remove ${name}", delete the folder, and add it again`,
+            });
+          continue;
+        }
+        await ensureDir(at, 0o700);
+        created.push(spelled);
+        for (const [file, text] of Object.entries(seedFiles(t, name))) {
+          await writeFileAtomic(path.join(at, file), text, 0o600);
+        }
       }
-    }
-    const st = await lstatOrUndefined(dir);
-    if (st?.isSymbolicLink()) {
-      throw new AgentenvError('symlinked-folder', `${dir} is a symlink; profile folders can't be symlinks`, {
-        exitCode: EXIT.usage,
-      });
-    }
-    if (st && !st.isDirectory()) throw new AgentenvError('not-a-folder', `${dir} exists and is not a folder`);
-    if (!current && st) {
-      warnings.push({
-        code: 'reused-folder',
-        message: `${dir} already exists and belongs to no profile (left by a removed one?). "${name}" uses it now, with any ${t.name} login still in it; to start fresh, run "agentenv remove ${name}", delete the folder, and add it again`,
-      });
-    }
-    await ensureDir(profilesDir, 0o700);
-    await ensureDir(path.dirname(dir), 0o700);
-    if (await ensureDir(dir, 0o700)) {
-      created.push(dir);
-      for (const [file, text] of Object.entries(seedFiles(t, name))) {
-        await writeFileAtomic(path.join(dir, file), text, 0o600);
+      if (opts.auth !== undefined) {
+        const e = s.profiles[name];
+        const keep = new Set(e?.keepEnv ?? []);
+        for (const id of tools)
+          for (const v of CREDENTIAL_ENV[id]) {
+            if (opts.auth === 'api-key') keep.add(v);
+            else keep.delete(v);
+          }
+        await writeProfileFile(root, name, 'keep-env', [...keep]);
       }
-    }
-    if (!current) {
-      const tc: ToolConfig = { dir };
-      profile.tools[id] = tc;
-    }
-  }
-  config.profiles[name] = profile;
-  await saveConfig(root, config);
-  return { profile: toProfile(name, profile), config, created, warnings };
+      if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
+    },
+  );
+  return { setup: done.setup, created, warnings };
 }
 
 /** The folders your normal setup uses, for warnings. */
@@ -182,14 +118,16 @@ export function systemFolders(env: Env): Record<ToolId, string> {
 }
 
 /**
- * Registers folders you already use, in place and spelled exactly as given. Never moves, copies
- * or writes inside them.
+ * Links folders you keep elsewhere into a profile (`profiles/<name>/<tool>` becomes a symlink), each spelled exactly
+ * as given: the tool runs with that text, so Claude's sign-in, which is keyed to it, still matches. Never moves,
+ * copies or writes inside them. Refuses a folder that isn't there, your normal folder, a folder inside agentenv's own
+ * root and a folder another profile uses; warns about a second spelling of the same folder.
  */
-export async function adoptProfile(
+export async function linkProfile(
   name: string,
   dirs: Partial<Record<ToolId, string>>,
   opts: { root?: string; env?: Env; label?: string } = {},
-): Promise<ProfileChange> {
+): Promise<{ setup: Setup; warnings: Warning[] }> {
   assertProfileName(name);
   if (opts.label !== undefined) assertLabel(opts.label);
   const entries = Object.entries(dirs).filter((e): e is [ToolId, string] => e[1] !== undefined);
@@ -199,132 +137,106 @@ export async function adoptProfile(
     });
   }
   const env = opts.env ?? process.env;
-  const root = rootFrom({ root: opts.root, env });
-  const { config } = await readConfig(root);
   const warnings: Warning[] = [];
-  const profile: ProfileConfig = profileOf(config, name) ?? { tools: {} };
   const sys = systemFolders(env);
-
-  for (const [id, dir] of entries) {
-    const t = TOOLS[id];
-    const check = checkAdoptedPath(dir);
-    if (check.errors.length) {
-      throw new AgentenvError('bad-path', `--${id} ${JSON.stringify(dir)}: ${check.errors.join('; ')}`, {
-        exitCode: EXIT.usage,
-      });
-    }
-    for (const w of check.warnings) warnings.push({ code: 'adopt-path', message: `--${id} ${dir}: ${w}` });
-    const st = await fs.stat(dir).catch(() => undefined);
-    if (!st?.isDirectory()) {
-      throw new AgentenvError(
-        'missing-folder',
-        `--${id} ${dir}: no such folder (adopt registers folders you already use)`,
-        {
-          exitCode: EXIT.missingFolder,
-          hint: `to make a new one, run: agentenv add ${name} --tools ${id}`,
-        },
-      );
-    }
-    const lst = await fs.lstat(dir.length > 1 ? dir.replace(/[\\/]+$/, '') : dir);
-    const real = await realpathOrSelf(dir);
-    if (lst.isSymbolicLink()) {
-      warnings.push({ code: 'adopt-symlink', message: `--${id} ${dir} is a symlink to ${real}; kept as given` });
-    }
-    const current = profile.tools[id];
-    if (current && current.dir !== dir) {
-      throw new AgentenvError('tool-exists', `profile "${name}" already has a ${t.bin} folder: ${current.dir}`, {
-        exitCode: EXIT.usage,
-        hint: `remove the profile first (agentenv remove ${name}) or use another name`,
-      });
-    }
-    for (const [other, p] of Object.entries(config.profiles)) {
-      const tc = p.tools[id];
-      if (!tc || other === name) continue;
-      if (tc.dir === dir) {
-        throw new AgentenvError('folder-in-use', `profile "${other}" already uses ${dir}`, { exitCode: EXIT.usage });
-      }
-      if ((await realpathOrSelf(tc.dir)) === real) {
-        warnings.push({
-          code: 'same-folder',
-          message: `profile "${other}" uses the same folder spelled ${tc.dir}: that is a different login over the same files`,
+  const done = await change({ ...(opts.root && { root: opts.root }), env }, async (s) => {
+    const root = s.root;
+    const reuse = await claimName(s, root, name);
+    const current = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+    const plan: Array<[ToolId, string]> = [];
+    for (const [id, dir] of entries) {
+      const t = TOOLS[id];
+      const check = checkAdoptedPath(dir);
+      if (check.errors.length) {
+        throw new AgentenvError('bad-path', `--${id} ${JSON.stringify(dir)}: ${check.errors.join('; ')}`, {
+          exitCode: EXIT.usage,
         });
       }
-    }
-    if ((await realpathOrSelf(sys[id])) === real) {
-      throw new AgentenvError(
-        'system-folder',
-        `--${id} ${dir} is your normal ${t.name} folder: agentenv doesn't adopt it`,
-        {
-          exitCode: EXIT.usage,
-          hint: 'your normal setup already is the "system" profile (for example: agentenv local system, or agentenv global system)',
-        },
-      );
-    }
-    profile.tools[id] = { dir };
-  }
-  profile.adopted = true;
-  config.profiles[name] = profile;
-  await saveConfig(root, config);
-  return { profile: toProfile(name, profile), config, created: [], warnings };
-}
-
-export interface RemoveResult {
-  config: Config;
-  profile: Profile;
-  trustRemoved: string[];
-  rulesRemoved: string[];
-  wasGlobal: boolean;
-}
-
-/** Unregisters a profile from the config. Deletes nothing on disk. */
-export function removeProfile(config: Config, name: string): RemoveResult {
-  const p = profileOf(config, name);
-  if (!p) throw new AgentenvError('unknown-profile', `unknown profile "${name}"`, { exitCode: EXIT.unknownProfile });
-  const profile = toProfile(name, p);
-  delete config.profiles[name];
-  const trustRemoved = Object.keys(config.trusted).filter((d) => config.trusted[d] === name);
-  for (const d of trustRemoved) delete config.trusted[d];
-  const rulesRemoved = Object.keys(config.rules).filter((d) => config.rules[d] === name);
-  for (const d of rulesRemoved) delete config.rules[d];
-  const wasGlobal = config.global === name;
-  if (wasGlobal) delete config.global;
-  return { config, profile, trustRemoved, rulesRemoved, wasGlobal };
-}
-
-/**
- * Renames a profile in the config. Folders stay where they are: with `realRoot`, opt-in folders
- * that were computed from the name (ANTHROPIC_CONFIG_DIR of an adopted profile) are stored first,
- * so they don't move. Returns the trusted `.agentenv` folders that name the old profile; the
- * CLI rewrites the files agentenv wrote there.
- */
-export function renameProfile(
-  config: Config,
-  from: string,
-  to: string,
-  opts: { realRoot?: string } = {},
-): { config: Config; pinFolders: string[] } {
-  assertProfileName(to);
-  const p = profileOf(config, from);
-  if (!p) throw new AgentenvError('unknown-profile', `unknown profile "${from}"`, { exitCode: EXIT.unknownProfile });
-  if (own(config.profiles, to)) {
-    throw new AgentenvError('exists', `profile "${to}" already exists`, { exitCode: EXIT.usage });
-  }
-  if (opts.realRoot !== undefined) {
-    for (const id of TOOL_IDS) {
-      const tc = p.tools[id];
-      if (!tc) continue;
-      for (const ov of TOOLS[id].optionalVars ?? []) {
-        if (tc[ov.option] && tc[ov.dirKey] === undefined) tc[ov.dirKey] = optionalDirOf(ov, tc, opts.realRoot, from);
+      for (const w of check.warnings) warnings.push({ code: 'adopt-path', message: `--${id} ${dir}: ${w}` });
+      const st = await fs.stat(dir).catch(() => undefined);
+      if (!st?.isDirectory()) {
+        throw new AgentenvError(
+          'missing-folder',
+          `--${id} ${dir}: no such folder (link uses a folder you already have)`,
+          {
+            exitCode: EXIT.missingFolder,
+            hint: `to make a new one, run: agentenv add ${name} --tools ${id}`,
+          },
+        );
       }
+      const real = await realpathOrSelf(dir);
+      const lst = await fs.lstat(dir.length > 1 ? dir.replace(/[\\/]+$/, '') : dir);
+      if (lst.isSymbolicLink())
+        warnings.push({ code: 'adopt-symlink', message: `--${id} ${dir} is a symlink to ${real}; kept as given` });
+      if (isInside(dir, root) || isInside(real, s.realRoot)) {
+        throw new AgentenvError('inside-root', `--${id} ${dir} is inside agentenv's own folder`, {
+          exitCode: EXIT.usage,
+          hint: 'a profile can stand for another one: link its folders by their own path, or give it another name',
+        });
+      }
+      const have = current?.tools[id];
+      if (have && have.dir !== dir) {
+        throw new AgentenvError('tool-exists', `profile "${name}" already has a ${t.bin} folder: ${have.dir}`, {
+          exitCode: EXIT.usage,
+          hint: `remove the profile first (agentenv remove ${name}) or use another name`,
+        });
+      }
+      for (const [other, e] of Object.entries(s.profiles)) {
+        const tf = e.tools[id];
+        if (!tf || other === name || e.aliasOf !== undefined) continue;
+        if (tf.dir === dir) {
+          throw new AgentenvError('folder-in-use', `profile "${other}" already uses ${dir}`, { exitCode: EXIT.usage });
+        }
+        if ((await realpathOrSelf(tf.dir)) === real) {
+          warnings.push({
+            code: 'same-folder',
+            message: `profile "${other}" uses the same folder spelled ${tf.dir}: that is a different login over the same files`,
+          });
+        }
+      }
+      if ((await realpathOrSelf(sys[id])) === real) {
+        throw new AgentenvError(
+          'system-folder',
+          `--${id} ${dir} is your normal ${t.name} folder: agentenv doesn't link it`,
+          {
+            exitCode: EXIT.usage,
+            hint: 'your normal setup already is the "system" profile (for example: agentenv local system, or agentenv global system)',
+          },
+        );
+      }
+      if (!have) plan.push([id, dir]);
     }
-  }
-  const renamed: Record<string, ProfileConfig> = {};
-  for (const [n, v] of Object.entries(config.profiles)) renamed[n === from ? to : n] = v;
-  config.profiles = renamed;
-  for (const d of Object.keys(config.rules)) if (config.rules[d] === from) config.rules[d] = to;
-  if (config.global === from) config.global = to;
-  const pinFolders = Object.keys(config.trusted).filter((d) => config.trusted[d] === from);
-  return { config, pinFolders };
+    // Every planned entry is checked before anything is written: a held folder that still has a real folder for a
+    // tool being linked is refused with nothing changed (never `held` removed and then a failure, which would bring
+    // the removed profile back with its old folder).
+    for (const [id] of plan) {
+      const at = entryPath(root, name, id);
+      if (await lstatOrUndefined(at))
+        throw new AgentenvError('tool-exists', `profile "${name}" already has a ${TOOLS[id].bin} folder: ${at}`, {
+          exitCode: EXIT.usage,
+        });
+    }
+    const pdir = profilePath(root, name);
+    await ensureDir(profilesDir(root), 0o700);
+    await ensureDir(pdir, 0o700);
+    if (reuse) {
+      await fs.rm(path.join(pdir, 'held'), { force: true });
+      warnings.push({
+        code: 'reused-folder',
+        message: `${pdir} was left by a removed profile; any folders still in it belong to "${name}" again`,
+      });
+    }
+    for (const [id, dir] of plan) {
+      const at = entryPath(root, name, id);
+      if (await lstatOrUndefined(at))
+        throw new AgentenvError('tool-exists', `profile "${name}" already has a ${TOOLS[id].bin} folder: ${at}`, {
+          exitCode: EXIT.usage,
+        });
+      await fs.symlink(dir, at);
+    }
+    if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
+  });
+  return { setup: done.setup, warnings };
 }
 
 const CLAUDE_COPY = ['settings.json', 'CLAUDE.md', 'commands', 'skills', 'agents'];

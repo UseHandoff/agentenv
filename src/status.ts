@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
-import { ensureDir } from './fsutil.js';
-import type { ToolDef } from './tools.js';
+import { ensureDir } from './fsutil.ts';
+import type { ToolDef } from './tools.ts';
 
 export interface CommandResult {
   code: number | null;
@@ -68,7 +68,7 @@ export function parseClaudeAuthJson(r: CommandResult): SignInStatus {
   } catch {
     return { state: 'unknown', detail: 'unreadable output from claude auth status' };
   }
-  const str = (k: string) => (typeof json[k] === 'string' && json[k] !== '' ? (json[k] as string) : undefined);
+  const str = (k: string) => (typeof json[k] === 'string' && json[k] !== '' ? json[k] : undefined);
   const out: SignInStatus = {
     state: json.loggedIn === true ? 'signed-in' : json.loggedIn === false ? 'signed-out' : 'unknown',
   };

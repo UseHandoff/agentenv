@@ -3,10 +3,11 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { keychainNames } from '../src/keychain.js';
-import { TOOLS } from '../src/tools.js';
-import { REVIEWED } from './helpers/reviewed-env.js';
-import { POSIX, sandbox, which, type Sandbox } from './helpers/sandbox.js';
+import { keychainNames } from '../src/keychain.ts';
+import { loadSetup } from '../src/setup.ts';
+import { TOOLS } from '../src/tools.ts';
+import { REVIEWED } from './helpers/reviewed-env.ts';
+import { POSIX, sandbox, which, type Sandbox } from './helpers/sandbox.ts';
 
 /** Names matching `extract` anywhere in a (large) binary, read in chunks. */
 async function namesIn(file: string, extract: RegExp): Promise<Set<string>> {
@@ -56,7 +57,7 @@ beforeAll(async () => {
     const r = await sb.run(args);
     expect(r.code, r.stderr).toBe(0);
   }
-  const cfg = JSON.parse(await fs.readFile(path.join(sb.root, 'config.json'), 'utf8'));
+  const cfg = JSON.parse(JSON.stringify(await loadSetup({ root: sb.root })));
   dirs = { claude: cfg.profiles.work.tools.claude.dir, codex: cfg.profiles.work.tools.codex.dir };
   project = await sb.mkdir('home/Code/acme');
   const pin = await sb.run(['local', 'work'], { cwd: project });

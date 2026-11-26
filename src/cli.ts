@@ -4,40 +4,68 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { cmdDoctor, cmdExplain, cmdStatus, cmdWhich } from './commands/info.js';
-import { cmdAdd, cmdAdopt, cmdList, cmdRemove, cmdRename } from './commands/profiles.js';
-import { cmdExec, cmdLogin } from './commands/run.js';
-import { cmdCurrent, cmdGlobal, cmdLabel, cmdLocal, cmdShell, cmdTrust } from './commands/select.js';
-import { cmdInit, cmdRehash } from './commands/setup.js';
-import { USAGE, type Ctx } from './commands/context.js';
-import { EXIT, isAgentenvError } from './errors.js';
-import { defaultRoot } from './paths.js';
-import type { Env } from './types.js';
-import { VERSION } from './version.js';
+import {
+  cmdDoctor,
+  cmdExplain,
+  cmdPrefix,
+  cmdRoot,
+  cmdShims,
+  cmdStatus,
+  cmdWhence,
+  cmdWhich,
+} from './commands/info.ts';
+import { ALIASES, cmdCommands, cmdCompletions, cmdHelp, cmdHooks, plugins, runPlugin } from './commands/meta.ts';
+import { cmdAdd, cmdLink, cmdProfiles, cmdRemove, cmdRename } from './commands/profiles.ts';
+import { cmdExec, cmdLogin } from './commands/run.ts';
+import {
+  cmdCurrent,
+  cmdGlobal,
+  cmdLabel,
+  cmdLocal,
+  cmdProfileFile,
+  cmdProfileFileRead,
+  cmdProfileFileWrite,
+  cmdProfileName,
+  cmdProfileOrigin,
+  cmdShell,
+  cmdTrust,
+} from './commands/select.ts';
+import { cmdInit, cmdMigrate, cmdRehash } from './commands/setup.ts';
+import { USAGE, type Ctx } from './commands/context.ts';
+import { EXIT, isAgentenvError } from './errors.ts';
+import { defaultRoot } from './paths.ts';
+import type { Env } from './types.ts';
+import { VERSION } from './version.ts';
 
 const HELP = `agentenv ${VERSION}: rbenv for AI agent accounts.
 Pick which Claude Code or Codex account runs, per folder or per shell. Your normal setup stays untouched.
+Each profile is a folder in ~/.agentenv/profiles/.
 
-Usage: agentenv <command> [options]        agentenv <command> --help for one command
+Usage: agentenv [--debug] <command> [options]        agentenv help <command> for one command
 
 Set up
-  init                          Create ~/.agentenv, the shims and the shell hook files
+  init [<shell>] [--remove] [--print]
+                                Set up the root, shims and hook files, and load the hook from your
+                                shell's startup file (a marked block; --remove takes it out)
   add <name> [--label L] [--tools claude,codex] [--copy-from system|<profile>]
                                 Create a profile (one folder per tool), or add tools to one
-  adopt <name> --claude DIR [--codex DIR] [--label L] [--check]
-                                Register folders you already use, in place
-  remove <name>                 Unregister a profile (deletes nothing; prints how to)
-  rename <old> <new>            Rename a profile (folders stay put; pin files are updated)
-  list [--json]                 Profiles, labels and folders (* = current). Also: versions
+  link <name> --claude DIR [--codex DIR] [--label L] [--check]
+                                Link a tool folder you already have into a profile, in place (also: adopt)
+  remove <name>                 Remove a profile (its own folders stay, held; nothing of yours is deleted)
+  rename <old> <new> [--no-alias]
+                                Rename a profile (folders never move; the old name keeps working)
+  profiles [--bare] [--skip-aliases] [--json]
+                                Profiles and other names (* = current). Also: list, versions
   rehash                        Regenerate shims and hook files, and look the tools up on PATH again
+  migrate [--dry-run]           Move an old config.json setup to folders (also happens at the first change)
 
 Choose
-  global [<name>|system]        Show or set the default profile
+  global [<name>|system]        Show or set the global profile
   local [<name>] [--no-file] [--unset]
-                                Pin this folder: writes .agentenv (or a folder rule)
-  trust [dir] [--unset]         Trust an .agentenv file you got from elsewhere
+                                Pin this folder: writes .agentenv and approves it (or a folder rule)
+  trust [dir] [--unset]         Approve an .agentenv file you got from elsewhere
   label <dir> <label>|--unset   Mark a folder tree as work, personal…
-  shell [<name>|--unset] [--fish]
+  shell [<name>|-|--unset] [--fish]
                                 Use a profile in this shell (needs the hook, or eval the output)
 
 Run and inspect
@@ -46,27 +74,37 @@ Run and inspect
   login claude|codex [--profile|-p N]
                                 Run the tool's own sign-in inside the profile
   current                       The profile here, and why. Also: version
-  which [claude|codex]          The binary the shim runs (like rbenv which)
+  profile-name, profile-origin, profile-file [<dir>], profile-file-read <file>, profile-file-write <file> <name>
+                                rbenv's version-* commands (their names work too)
+  which [claude|codex]          The binary the shim runs
+  whence [--path] <tool>        Profiles that have a folder for a tool
+  prefix [<name>] [--tool T]    A profile's folder, or the exact folder a tool gets
+  root, shims [--short]         agentenv's folder; its shims
   explain [claude|codex]        Binary, profile and why, variables set and removed, Keychain names
   status [--system] [--json]    Sign-in state per profile, from the tools themselves
   doctor [--json] [--no-versions]
                                 Find leaks and misconfigurations
+  commands, completions <cmd>, hooks <cmd>, help [--usage] <cmd>
   --version, -v                 agentenv's own version
 
-Environment: AGENTENV_ROOT (default ~/.agentenv), AGENTENV_PROFILE, AGENTENV_QUIET=1,
-AGENTENV_ALLOW_MISMATCH=1. agentenv never signs in, never reads credentials, and never edits
-~/.claude, ~/.claude.json, ~/.codex, your shell startup files or your projects' agent files.`;
+Plugins: agentenv-<name> in ~/.agentenv/plugins/<plugin>/bin or on PATH runs as "agentenv <name>".
+Hooks: executable files in ~/.agentenv/agentenv.d/exec/ and rehash/ (and AGENTENV_HOOK_PATH) run first.
+Environment: AGENTENV_ROOT (default ~/.agentenv), AGENTENV_PROFILE, AGENTENV_DIR, AGENTENV_DEBUG=1,
+AGENTENV_QUIET=1, AGENTENV_ALLOW_MISMATCH=1. agentenv never signs in, never reads credentials, and never edits
+~/.claude, ~/.claude.json, ~/.codex or your projects' agent files; the only line it adds to your shell startup
+file is its own marked block (agentenv init --remove takes it out).`;
 
 type Command = (ctx: Ctx, args: string[]) => Promise<number>;
 
 const COMMANDS: Record<string, Command> = {
   init: cmdInit,
   add: cmdAdd,
-  adopt: cmdAdopt,
+  link: cmdLink,
   remove: cmdRemove,
   rename: cmdRename,
-  list: cmdList,
+  profiles: cmdProfiles,
   rehash: cmdRehash,
+  migrate: cmdMigrate,
   global: cmdGlobal,
   local: cmdLocal,
   trust: cmdTrust,
@@ -75,14 +113,24 @@ const COMMANDS: Record<string, Command> = {
   exec: cmdExec,
   login: cmdLogin,
   current: cmdCurrent,
+  'profile-name': cmdProfileName,
+  'profile-origin': cmdProfileOrigin,
+  'profile-file': cmdProfileFile,
+  'profile-file-read': cmdProfileFileRead,
+  'profile-file-write': cmdProfileFileWrite,
   which: cmdWhich,
+  whence: cmdWhence,
+  prefix: cmdPrefix,
+  root: cmdRoot,
+  shims: cmdShims,
   explain: cmdExplain,
   status: cmdStatus,
   doctor: cmdDoctor,
+  commands: cmdCommands,
+  completions: cmdCompletions,
+  help: cmdHelp,
+  hooks: cmdHooks,
 };
-
-/** rbenv and pyenv habits: `version` is the current selection, `versions` the list. */
-const ALIASES: Record<string, string> = { version: 'current', versions: 'list' };
 
 /** Control characters other than newline and tab never reach your terminal from agentenv's own output. */
 function clean(s: string): string {
@@ -102,14 +150,16 @@ async function logicalCwd(env: Env, physical: string): Promise<string> {
 }
 
 export async function main(argv: string[], env: Env = process.env): Promise<number> {
-  const [first, ...args] = argv;
+  let rest = argv;
+  if (rest[0] === '--debug') {
+    env = { ...env, AGENTENV_DEBUG: '1' };
+    rest = rest.slice(1);
+  }
+  const [first, ...args] = rest;
   const out = (s: string) => void process.stdout.write(clean(s) + '\n');
   const err = (s: string) => void process.stderr.write(clean(s) + '\n');
-  if (first === undefined || first === 'help' || first === '--help' || first === '-h') {
-    const topic = first === 'help' ? args[0] : undefined;
-    const cmd = topic !== undefined ? (ALIASES[topic] ?? topic) : undefined;
-    if (cmd !== undefined && Object.hasOwn(USAGE, cmd)) out(`usage: ${USAGE[cmd]}`);
-    else out(HELP);
+  if (first === undefined || first === '--help' || first === '-h' || (first === 'help' && args.length === 0)) {
+    out(HELP);
     return first === undefined ? EXIT.usage : 0;
   }
   if (first === '--version' || first === '-v') {
@@ -118,11 +168,7 @@ export async function main(argv: string[], env: Env = process.env): Promise<numb
   }
   const cmd = Object.hasOwn(ALIASES, first) ? (ALIASES[first] as string) : first;
   const run = Object.hasOwn(COMMANDS, cmd) ? COMMANDS[cmd] : undefined;
-  if (!run) {
-    err(`agentenv: unknown command "${first}" (see: agentenv help)`);
-    return EXIT.usage;
-  }
-  if (cmd !== 'exec' && (args[0] === '--help' || args[0] === '-h')) {
+  if (run && cmd !== 'exec' && cmd !== 'completions' && (args[0] === '--help' || args[0] === '-h')) {
     out(`usage: ${USAGE[cmd] ?? `agentenv ${cmd}`}`);
     return 0;
   }
@@ -138,7 +184,20 @@ export async function main(argv: string[], env: Env = process.env): Promise<numb
       err,
       ...(process.argv[1] ? { self: process.argv[1] } : {}),
     };
-    return await run(ctx, args);
+    if (!run) {
+      const plugin = /^[a-z0-9][a-z0-9._-]*$/.test(first) ? (await plugins(ctx)).get(first) : undefined;
+      if (!plugin) {
+        err(`agentenv: unknown command "${first}" (see: agentenv help)`);
+        return EXIT.usage;
+      }
+      return (await runPlugin(ctx, plugin, args)).code;
+    }
+    const code = await run(ctx, args);
+    if (code === -1) {
+      out(HELP);
+      return 0;
+    }
+    return code;
   } catch (e) {
     if (isAgentenvError(e)) {
       err(`agentenv: ${e.message}${e.hint ? ` (${e.hint})` : ''}`);

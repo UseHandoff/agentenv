@@ -1,5 +1,5 @@
-import type { FolderKey } from '../folders.js';
-import { isShellSafePath } from '../paths.js';
+import type { FolderKey } from '../folders.ts';
+import { isShellSafePath } from '../paths.ts';
 
 /** POSIX single-quoted string. Callers only pass names and validated paths (no quotes, no newlines). */
 export function shq(s: string): string {

@@ -1,284 +1,216 @@
 # agentenv design
 
-**Status:** draft 2, 2026-11-15. v0.1 is built (see the README for what it does today); this document keeps the
-reasoning. Where they differ, the code and README win.
-**Tested against:** Claude Code 2.1.325, codex-cli 0.169.0, Node 24.19, macOS (Apple Silicon).
-Every claim marked *(spike)* is still untested and must be checked before we rely on it.
+**Status:** draft 3, 2026-11-25. agentenv 0.2 keeps its profiles as folders, like rbenv keeps its versions. Where this
+document and the code differ, the code and README win.
+**Tested against:** Claude Code 2.1.325, codex-cli 0.169.0, Node 24, macOS (Apple Silicon).
+Every claim marked _(spike)_ is still untested and must be checked before we rely on it.
 
-agentenv is "rbenv for AI agent accounts". You keep several accounts per tool (Claude personal and work,
-ChatGPT personal and work) and pick one per folder or per shell. Your normal setup stays untouched.
+agentenv is "rbenv for AI agent accounts". You keep several accounts per tool (Claude personal and work, ChatGPT
+personal and work) and pick one per folder or per shell. Your normal setup stays untouched.
 
 ```sh
-agentenv add work --label work
-agentenv add personal --label personal
-agentenv global personal
+agentenv init                        # root, shims, hook files, and one marked block in your shell's startup file
+agentenv add work --label work       # ~/.agentenv/profiles/work/{claude,codex}/
+agentenv link side --claude ~/.claude-side   # a folder you already have, linked in place
+agentenv global side
 cd ~/Code/acme && agentenv local work
-agentenv login claude        # Claude's own sign-in, inside the "work" profile
-claude                       # runs on the work account
-cd ~/Code/side && claude     # runs on the personal account, alongside the work one
+agentenv login claude                # Claude's own sign-in, inside the "work" profile
+claude                               # runs on the work account
+cd ~/Code/side && claude             # runs on the side account, alongside the work one
 ```
 
-It is a standalone open-source (MIT) CLI that developers use on its own. It is also a small TypeScript library that
-Handoff uses underneath (see section 10).
+It is a standalone open-source (MIT) CLI that people use on its own, and a small TypeScript library any app can use
+(section 10). Nothing in it knows who calls it.
 
 ---
 
 ## 1. Goals and non-goals
 
-**v0.1 goals**
+**Goals**
 
-- Choose the account per folder (`.agentenv` file or folder rule), per shell (`agentenv shell`) or per command
-  (`agentenv exec`). Several accounts can run at the same time.
-- Support **Claude Code** and **Codex CLI**.
-- **No footprint.** agentenv never writes to `~/.claude`, `~/.claude.json`, `~/.codex`, shell startup files, the PATH
-  configuration, or a project's `.claude/`, `CLAUDE.md` or `AGENTS.md`. It writes only in its own root and, when you ask,
-  a `.agentenv` file in a folder.
-- **Tool definitions are data** (section 6.4). Gemini CLI, Grok CLI and others need one table entry and tests, not new logic.
-- **Fast.** No Node on the hot path. Shims are generated POSIX `sh` scripts that use builtins only.
-- **Explains itself.** `which`, `current` and `doctor` say which account a tool will use, why, and what could leak.
-- **A library for Handoff**: `resolveProfile`, `envFor` and `createProfile`.
-
-**v0.2 (if the spikes pass)**
-
-- `agentenv open claude-desktop|codex-desktop`: separate desktop app instances per profile (section 7.4).
-- Gemini CLI and Grok CLI entries (experimental), Linux shims proven in CI, Homebrew formula, `agentenv ide vscode` (prints a snippet).
-- Windows (needs its own shim format and spikes).
+- Choose the account per folder (an approved `.agentenv` file or a folder rule), per shell (`agentenv shell`) or per
+  command (`agentenv exec`). Several accounts run at the same time.
+- Work like rbenv wherever that ports (section 7's table): profiles are folders, the global profile is a plain file, a
+  tool folder kept elsewhere is linked in, aliases, plugins, hooks, `init`.
+- Support **Claude Code** and **Codex CLI**. Tool definitions are data (section 6.4).
+- **No footprint.** agentenv never writes to `~/.claude`, `~/.claude.json`, `~/.codex`, the PATH configuration, or a
+  project's `.claude/`, `CLAUDE.md` or `AGENTS.md`. It writes in its own root, a `.agentenv` file when you ask, and one
+  marked block in your shell's startup file (`init`, which `init --remove` takes out).
+- **Fast.** No Node on the hot path. Shims and hook files are generated POSIX `sh` that uses builtins only.
+- **Explains itself.** `which`, `current`, `explain`, `doctor` and `--debug` say which account a tool will use and why.
 
 **Non-goals**
 
-- agentenv never signs in or out, and never stores, reads, copies, swaps or refreshes credentials. Each tool runs its own sign-in.
-- It doesn't sync, merge or symlink settings between profiles. The one exception is an opt-in, one-time copy when a profile is created.
-- It doesn't change your default (`system`) setup, edit startup files, or run a background service. It makes no network requests and has no telemetry.
-- Quota tracking and switching accounts when one runs low are Handoff's job.
+- agentenv never signs in or out, and never stores, reads, copies, swaps or refreshes credentials. Each tool runs its
+  own sign-in.
+- It doesn't sync, merge or symlink settings between profiles (an opt-in, one-time copy at `add` is the exception).
+- It never falls back to another account by itself, runs no background service, makes no network requests, and has no
+  telemetry.
+- Quota tracking and switching accounts when one runs low belong to whatever app uses it.
 - It doesn't manage tool versions.
 
 ---
 
-## 2. The model
+## 2. The model and the layout
 
-A **profile** is a name, an optional label, and one folder per tool.
+A **profile** is a folder in `profiles/`, the way an rbenv version is a folder in `versions/`. `system` is your normal
+setup (no folder variable set), as if agentenv weren't installed.
 
-- Names match `^[a-z0-9][a-z0-9._-]{0,63}$`.
-- `system` is reserved: it means your normal setup.
-- "Profile" also means something else in Codex (config layers). Docs always say "agentenv profile" where that could confuse.
-
-```
-~/.agentenv/                      AGENTENV_ROOT, mode 0700
-  config.json                     the only source of truth (written only by agentenv)
-  shims/claude, shims/codex       generated by `rehash`
-  shell/agentenv.zsh|bash|fish    generated hook files, sourced by your shell
-  cache/                          scratch space for version probes
-  profiles/<name>/claude/         CLAUDE_CONFIG_DIR for that profile
-  profiles/<name>/codex/          CODEX_HOME (seeded with config.toml)
-  profiles/<name>/anthropic/      ANTHROPIC_CONFIG_DIR (opt-in, see 6.1)
-```
-
-Another npm package also installs a binary named `agentenv`, and its README suggests `~/.agentenv/marketplace`.
-So agentenv touches only the entries it created and listed in `config.json`, and it ignores everything else in the root.
-
-**`system`** means "as if agentenv weren't installed". agentenv unsets the variables it manages (`CLAUDE_CONFIG_DIR`,
-`CODEX_HOME`, …) and passes everything else through, credential variables included.
-
-It never *sets* `CLAUDE_CONFIG_DIR=~/.claude` or `CLAUDE_CONFIG_DIR=""`. Claude 2.1.325 hashes the literal string into the
-Keychain entry name, so either value would pick a different login. An explicit `~/.claude` also moves `.claude.json`
-into `~/.claude/`. An empty value uses the default login while the config folder becomes `""` (files land in the
-current folder).
-
-**Adopted profiles.** `agentenv adopt work --claude /Users/you/.claude-work --codex /Users/you/.codex-work` registers
-folders you already use, in place. It never moves or copies them and never writes inside them. That way the founder's
-existing hand-made folders and logins keep working.
-
-**One spelling per folder, forever.** Claude picks its Keychain entry from the exact `CLAUDE_CONFIG_DIR` text. Codex
-resolves symlinks first. So the stored string is the identity:
-
-- **Created folders:** an absolute path under the realpath of the root, NFC-normalized, with no trailing slash, no `..`
-  and no symlinks inside.
-- **Adopted folders:** must be absolute. The string is kept *exactly as given*, because it is the one the user signed
-  in with. A trailing slash or a symlink gets a warning, never a silent fix.
-- **Rejected everywhere:** empty, relative, `~`, `..`, and paths containing `'` or a newline (generated shell code
-  single-quotes them).
-- **Never moved.** `agentenv rename` changes only the name in `config.json`.
-
-**`config.json`** (format version 1):
-
-```json
-{
-  "version": 1,
-  "global": "personal",
-  "profiles": {
-    "work": {
-      "label": "work",
-      "tools": {
-        "claude": { "dir": "/Users/you/.agentenv/profiles/work/claude" },
-        "codex":  { "dir": "/Users/you/.agentenv/profiles/work/codex" }
-      }
-    },
-    "personal": {
-      "label": "personal",
-      "adopted": true,
-      "tools": { "claude": { "dir": "/Users/you/.claude-personal" } },
-      "keepEnv": []
-    }
-  },
-  "trusted": { "/Users/you/Code/acme": "work" },
-  "rules":   { "/Users/you/Code/client-x": "work" },
-  "labels":  { "/Users/you/Code/work": "work", "/Users/you/Code/side": "personal" },
-  "settings": { "labelMismatch": "warn", "respectHandSetEnv": true }
-}
+```text
+~/.agentenv/                     AGENTENV_ROOT (0700)
+  profile                        the global profile: one name; missing = system            (rbenv: version)
+  profiles/                      one folder per profile                                    (rbenv: versions/)
+    work/                        made by `agentenv add work`
+      claude/                    a real folder: CLAUDE_CONFIG_DIR is <realRoot>/profiles/work/claude
+      codex/                     a real folder (config.toml seeded)
+      label                      work                                     (optional)
+      keep-env                   credential variables let through, one per line (optional)
+    side/                        made by `agentenv link side --claude /Users/you/.claude-side`
+      claude -> /Users/you/.claude-side          a symlink; its text is what CLAUDE_CONFIG_DIR gets
+    w -> work                    an alias
+    old/                         a held folder (not a profile)
+      held                       new        (the profile that links to these folders; empty: left by `remove`)
+      claude/
+  trusted                        approved .agentenv files: "<profile> <absolute folder>", one a line
+  rules                          folder rules: "<profile> <absolute folder>", one a line
+  labels                         folder labels: "<label> <absolute folder>", one a line
+  settings/label-mismatch        warn | block | off (missing = warn)
+  settings/hand-set              respect | ignore (missing = respect)
+  config.json                    a stub: {"version": 2, …} (stops older agentenv versions)
+  config-v1.json                 the migration's backup of an old config.json
+  bin/agentenv                   the command (a small sh launcher), on PATH through the hook  (rbenv: bin/)
+  libexec/agentenv-<version>/    the build it runs (the newest and the one before)
+  plugins/, agentenv.d/          plugins and hooks (section 7)
+  shims/, shell/, cache/         generated shims and hook files; probe folders
+  lock                           held while a change is made
 ```
 
-- `trusted`: `.agentenv` files you wrote or approved.
-- `rules`: folder rules that need no file in the folder.
-- `labels`: what kind of work a folder tree holds.
-
-Per-profile options:
-
-- `label`: free text, normally `work` or `personal`.
-- `tools.<id>.auth`: `"plan"` (the default) or `"api-key"`.
-- `keepEnv`: credential variables this profile lets through.
-- `tools.claude.isolateConsoleProfiles`: opt-in. Its folder is stored as `tools.claude.consoleDir` once `rename` needs
-  it, so it never moves.
-- The Codex daemon is off through the seeded `config.toml` (edit that file to turn it on); there is no config option.
+- **Names**: 1–64 of `a-z0-9._-`, starting with a letter or digit; `system` is reserved.
+- **Entries.** In a profile folder, `claude`, `codex` and `anthropic` are each a real folder (made by `add`) or a symlink
+  to a folder elsewhere (made by `link`). No entry: the profile has no folder for that tool. `anthropic` present sets
+  `ANTHROPIC_CONFIG_DIR` (Console sign-ins kept apart, _spike_).
+- **`label`** holds one name; **`keep-env`** holds variable names, one per line (a key profile lists its tool's
+  credential variables there).
+- **An alias** is a symlink in `profiles/` whose text is another profile's name (or `<root>/profiles/<name>`), or a held
+  folder whose `held` names a profile. It runs as that profile. Any other symlink of a whole profile is broken.
+- **A held folder** has a `held` file: it keeps real tool folders that a profile links to (after `rename`) or that
+  `remove` left behind (`held` empty). Real folders are held, never moved, because Claude's sign-in is keyed to their
+  path (section 9).
+- **Root files** are plain text; `#` lines are comments. A bad line stops the command (and `rehash`) with the file and
+  line named, never skipped: a skipped rule could pick another account, and a skipped approval would ignore your pin.
+- **`config.json`** is a stub in every folder-layout root, so an older agentenv (which reads only version 1) refuses it
+  instead of seeing no profiles and running everything as `system`.
 
 ---
 
 ## 3. How a profile is chosen
 
-The first match wins. `agentenv current` prints the source in rbenv style: `work (set by /Users/you/Code/acme/.agentenv)`.
+The first match wins:
 
-| # | Source | Set by |
-| --- | --- | --- |
-| 1 | `AGENTENV_PROFILE` | `agentenv shell`, `agentenv exec --profile`, or inherited from a parent run. Shims export it, so **nested runs never switch accounts**. Example: Claude running `codex` in another folder stays on the same profile. `system` is the exception: it loses to a hand-set folder variable, because `system` means "as if agentenv weren't installed". |
-| 2 | A hand-set tool variable (per tool) | `CLAUDE_CONFIG_DIR` / `CODEX_HOME` that is set, non-empty, and not a value agentenv's hook exported. The hook remembers its own exports in shell variables; in a new shell that inherited them, the `AGENTENV_ACTIVE` marker plus "the active profile's folder, or anything under `<root>/profiles/`" identifies them, so values exported before a `rename` or `remove` still count as agentenv's. A hand-set value is used as-is and reported as "hand-set", so your old aliases keep working. Turn this off with `settings.respectHandSetEnv: false`. An empty value counts as unset. |
-| 3 | Nearest folder setting, walking up to `/` | At each folder: a **trusted** `.agentenv` file, then a folder rule from `rules`. The walk starts from the physical folder (`cd -P` in the shims), then from `$PWD` as typed. Each folder in the config matches by its stored spelling or its real path, and ignoring ASCII letter case when its volume is case-insensitive (the macOS default). |
-| 4 | Global default | `agentenv global <name>` |
-| 5 | `system` | Nothing else matched. |
+1. `AGENTENV_PROFILE` (from `agentenv shell`, `exec --profile`, or a parent run), except `system` against a hand-set
+   folder variable;
+2. a hand-set folder variable (`CLAUDE_CONFIG_DIR=… claude`), used as-is, unless `settings/hand-set` says `ignore`;
+3. walking up from `AGENTENV_DIR` (relative: from the current folder; not a folder stops with 64) or the current
+   folder, physical then as typed: at each folder an **approved** `.agentenv`, then a folder rule;
+4. the global profile (`<root>/profile`);
+5. `system`.
 
-**`.agentenv` files.** They are honored only if all of these hold:
+**Approvals.** An `.agentenv` counts only when its folder and the name it says are in `<root>/trusted`. `agentenv local`
+writes the file and its approval line; `agentenv trust` approves a file from elsewhere after showing it; editing the
+name makes it unapproved again. An unapproved file is skipped with one line on stderr ("agentenv: ignoring
+/x/.agentenv until you approve it: agentenv trust /x") and the walk goes on. A downloaded or cloned file never switches
+accounts without you knowing. The file format: the first non-comment line among the first 10, a valid name; a regular
+file, not a symlink; a folder named `.agentenv` is skipped silently; a file with no valid name is skipped with one
+warning (an env file someone named `.agentenv` mustn't stop `claude`).
 
-- **Regular file.** It must be a regular file and not a symlink. A *directory* named `.agentenv`, which the other
-  agentenv tool creates, is ignored silently.
-- **Content.** One profile name in the first 10 lines, optional `#` comment lines. Never a path or a command. Never
-  sourced or executed: the shim only compares the text with strings baked into it. Control characters are replaced
-  before any line is shown.
-- **Trusted.** The folder and name pair must be in `trusted`.
-  - `agentenv local` adds the entry for the file it writes.
-  - `agentenv trust` adds it for a file you got from elsewhere, such as a cloned repo.
-  - Untrusted files are ignored with a one-line warning on stderr. Names like `work` are common, so a cloned repo must not pick one of your accounts.
-  - If the name in the file changes, the trust entry no longer matches.
-- **Owner and mode don't matter**, on either side. Trust binds a folder to one name, so editing the file can only make
-  it untrusted. (An earlier draft checked them in Node only, so `current` and the shims disagreed.)
+**A profile speaks only for the tools it has.** When the profile chosen has no folder for a tool, the choice for that
+tool goes on to the next source, as if that profile weren't there. One `.agentenv` names one profile for every tool,
+and a Claude-only profile pinned in a folder mustn't stop `codex` there or decide it. `system` speaks for every tool.
+`AGENTENV_PROFILE` keeps the first choice, so nested runs (Claude running `codex`) never switch accounts. `exec --profile
+<name>` for a tool that profile hasn't got still stops (exit 65): you asked for it by name. An unknown profile stops
+(64, with its origin) and a broken entry stops (66): neither is skipped.
 
-**Folder rules** (`agentenv local --no-file work`) give the same result without adding a file to a repo you don't
-want to touch.
+**Origins** read like rbenv's: "set by /Users/you/Code/acme/.agentenv", "set by AGENTENV_PROFILE", "set by a folder
+rule for /Users/you/work", "set by /Users/you/.agentenv/profile".
 
-Folders are matched as text against `$PWD` and its parents. `sh` re-checks an inherited `PWD` when it starts, so a
-stale value isn't used. `local` and `trust` record both the physical path and the `$PWD` spelling when they differ.
+**Labels.** A profile's `label` and a folder's label (the nearest one walking up) are compared; a mismatch warns, or
+with `settings/label-mismatch` = `block` stops (77) unless `AGENTENV_ALLOW_MISMATCH=1`.
 
-**Labels.** `agentenv label ~/Code/side personal` marks a folder tree; the nearest label wins. A mismatch is when a
-profile's label differs from its folder's label, for example the `work` profile used in a folder marked `personal`.
-On a mismatch:
-
-- shims, the hook and `exec` print one line on stderr: `agentenv: warning: profile "work" (work) in a folder marked personal: /Users/you/Code/side`;
-- `which`, `current`, `status` and `doctor` show it too;
-- with `settings.labelMismatch: "block"` the tool refuses to start, unless `AGENTENV_ALLOW_MISMATCH=1` is set.
-
-A profile or folder without a label never triggers this.
+**Folder matching.** A stored folder matches when spelled the same, by its real path, and (on a case-insensitive
+volume) ignoring ASCII case. `local` records the real path, the path as given and `$PWD`'s spelling.
 
 ---
 
 ## 4. Shims
 
-`~/.agentenv/shims/claude` and `~/.agentenv/shims/codex` are generated **POSIX `sh`** scripts.
-
-- **Install.** You put the shims folder first on PATH yourself (`init` prints the line). agentenv never edits startup files or `~/.local/bin`, which Claude's updater owns.
-- **Compiled.** `rehash` compiles a shim for every known tool from `config.json`. Every command that changes the config re-runs it, writing a temp file and renaming it into place so a running shim never sees half a file.
-- **What is baked in:**
-  - the real binary's absolute path: the first match on PATH outside the shims folder (and not inside a pinned project folder or the folder the command runs in), with symlinks left unresolved so the tool's self-update keeps working. Config changes keep the path already baked in while it exists; only `init` and `rehash` look it up again, and they report a change. A tool that isn't installed gets a shim with no path;
-  - the profile table, `trusted`, `rules`, `labels`, the global profile and the strip list.
-- **Self-contained.** At run time a shim reads only `.agentenv` files, from the current folder up to the first trusted one.
-- **Builtins only.** No `$(…)`, backticks, `dirname`, `readlink` or Node, and no call back into `agentenv`. This is unlike rbenv, whose shims run `rbenv exec`. CI fails any generated shim that contains `$(` or a backtick.
-- **Speed.** Measured medians: direct exec 3.8 ms, a shim with a single `$(dirname)` 9.6 ms, `node -e ''` 26 ms. Target: under +3 ms over a direct call.
-- **Fallback.** If the baked path is gone (or there is none), the shim searches PATH with builtins, skipping the shims folder, project folders, empty, `.` or relative entries, and any file whose second line is the shim marker (so a shims folder reached by another spelling can't make it exec itself forever). If nothing is found it stops with exit 127.
-- **Loud failures.** An unknown profile exits 64, a missing profile folder exits 66 ("run agentenv doctor"), and a profile without that tool also stops. A shim never falls back to `system` or another account on its own.
-- **Not Node-dependent.** The shims keep working if Node or agentenv breaks. To undo everything, take the shims folder off PATH.
-
-Shape of a generated shim (abbreviated; the generator is the source of truth):
+One shim per known tool in `shims/`, compiled from the setup at every change: POSIX `sh`, builtins only (no command
+substitution, no external programs, no Node, no call back into agentenv), with the real binary baked in. Baked for each
+profile and alias: the exact folder text (section 9), the variables to remove, its label; and the approvals, rules,
+folder labels, global profile and settings. At run time a shim reads only `.agentenv` files.
 
 ```sh
 #!/bin/sh
-# Generated by "agentenv rehash" from /Users/you/.agentenv/config.json. Do not edit.
-real='/Users/you/.local/bin/claude'
-[ -z "${CLAUDE_CONFIG_DIR-}" ] && unset CLAUDE_CONFIG_DIR      # never pass an empty value on
-p=${AGENTENV_PROFILE-}
-if [ -z "$p" ] && [ -n "${CLAUDE_CONFIG_DIR-}" ]; then
-  case "${AGENTENV_ACTIVE-}|$CLAUDE_CONFIG_DIR" in
-    'work|/Users/you/.agentenv/profiles/work/claude'|'personal|/Users/you/.claude-personal') ;;  # set by the hook
-    *) exec "$real" "$@" ;;                                       # hand-set: leave it alone
-  esac
-fi
-d=$PWD
-while [ -z "$p" ]; do
-  n=
-  if [ -f "$d/.agentenv" ] && [ ! -L "$d/.agentenv" ]; then
-    while IFS= read -r l || [ -n "$l" ]; do
-      case $l in ''|'#'*) ;; *) n=$l; break ;; esac
-    done < "$d/.agentenv"
-    case "$d|$n" in
-      '/Users/you/Code/acme|work') p=work ;;
-      *) echo "agentenv: ignoring untrusted $d/.agentenv (run: agentenv trust)" >&2 ;;
-    esac
-  fi
-  [ -z "$p" ] && case $d in '/Users/you/Code/client-x') p=work ;; esac
-  [ -z "$d" ] && break
-  d=${d%/*}
-done
-: "${p:=personal}"                                                # global default
-# (label check: the same walk over baked labels; omitted here)
-export AGENTENV_PROFILE="$p"
+# Generated by "agentenv rehash" from /Users/you/.agentenv. Do not edit.
+# agentenv-version: 0.2.0
+# Shim for claude (Claude Code). To stop using agentenv, take /Users/you/.agentenv/shims off your PATH.
+real='/opt/homebrew/bin/claude'
+…                                   # PATH search if the binary is gone (shims and project folders skipped)
+p=${AGENTENV_PROFILE-}; s='AGENTENV_PROFILE'; p0=
+…                                   # a hand-set CLAUDE_CONFIG_DIR: exec as-is
+case $p in 'outer') p0=$p; p= ;; esac   # a profile with no claude folder doesn't decide claude
+…                                   # AGENTENV_DIR, then the walk over approved .agentenv files and rules
 case $p in
-  work)     export CLAUDE_CONFIG_DIR='/Users/you/.agentenv/profiles/work/claude' ;;
-  personal) export CLAUDE_CONFIG_DIR='/Users/you/.claude-personal' ;;
-  system)   unset CLAUDE_CONFIG_DIR; exec "$real" "$@" ;;
-  *)        echo "agentenv: unknown profile '$p' (see: agentenv list)" >&2; exit 64 ;;
+  'work') export CLAUDE_CONFIG_DIR='/Users/you/.agentenv/profiles/work/claude'; unset ANTHROPIC_API_KEY … ;;
+  'side') export CLAUDE_CONFIG_DIR='/Users/you/.claude-side'; unset … ;;
+  'bad') printf '…' >&2; exit 66 ;;     # a broken entry
+  system) unset CLAUDE_CONFIG_DIR; export AGENTENV_PROFILE="${p0:-system}"; exec "$real" "$@" ;;
+  *) printf 'agentenv: unknown profile "%s" (set by %s; …)\n' "$p" "$s" >&2; exit 64 ;;
 esac
-unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN \
-  ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_IDENTITY_TOKEN \
-  ANTHROPIC_IDENTITY_TOKEN_FILE CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
-  CLAUDE_SECURESTORAGE_CONFIG_DIR
+export AGENTENV_PROFILE="${p0:-$p}"
 exec "$real" "$@"
 ```
 
-*(spike, before release)* Run `claude doctor` and `claude update` in a temp HOME with the shims folder first on PATH.
-The code suggests no "Multiple installations" warning, because that list is built from install types and doesn't scan PATH.
+- The marker line and `real='…'` line stay as they are (other programs read them); the second line names the version
+  that wrote the file, and an older agentenv never writes over files a newer one made.
+- `AGENTENV_DEBUG=1` prints each step on stderr: names and folder paths only, never another variable's value.
+- A change that keeps going (any write) keeps each shim's baked binary while it exists; `rehash` and `init` look the
+  tools up on PATH again, skipping binaries inside project folders.
+- Shims made before an update keep running unchanged (they never read the root) until the next change regenerates them.
 
 ---
 
-## 5. The shell hook (optional)
+## 5. The hook and `init`
 
-Shims are the default because they work everywhere: terminals, IDEs, scripts, cron, and agents that start other agents.
-The hook adds two things:
+The hook files (`shell/agentenv.{zsh,bash,fish}`) are generated like the shims. Sourced from your startup file, a hook:
 
-- `agentenv shell` (it needs a shell function);
-- the variables exported in your interactive shell, for programs that read them without going through a shim, such as an
-  IDE extension or `npx` started from that shell.
+- puts `shims/` and `bin/` first on PATH, and at each prompt moves the shims back to the front if a later startup line
+  (an installer's `PATH=~/.local/bin:$PATH`) put a folder before them;
+- in interactive shells, exports the folder variables of the current folder's profile (marking its own values with
+  `AGENTENV_ACTIVE`, so a value you set by hand is left alone), and unsets those of tools the profile has no folder for;
+- defines the `agentenv` shell function: `shell <name>`, `shell -` (back to `AGENTENV_PROFILE_OLD`), `shell --unset`;
+  runs `agentenv-sh-<name>` plugins and runs their output in this shell; re-sources itself and `hash -r` after a change;
+- completes `agentenv` commands and arguments through `agentenv commands` and `agentenv completions` (on Tab only).
 
-How it works:
+**`agentenv init [<shell>]`** (rbenv 1.3's `init`, with a way back) sets up the root, shims and hook files, then adds
+one marked block to your login shell's startup file (`$SHELL`, or the shell named): zsh `${ZDOTDIR:-$HOME}/.zshrc`;
+bash `~/.bash_profile` on macOS (`~/.bashrc` when there's none) and `~/.bashrc` elsewhere; fish
+`${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish`.
 
-- **Setup.** `~/.agentenv/shell/agentenv.zsh`, `.bash` and `.fish` are static files generated by `rehash`. You add
-  `source ~/.agentenv/shell/agentenv.zsh` to your startup file yourself, at the end, after anything that adds
-  `~/.local/bin` to PATH. It also puts the shims on PATH. There is no `eval "$(agentenv init -)"`, so no process starts
-  when the shell does.
-- **When it runs.** zsh `chpwd`, bash `PROMPT_COMMAND` with a "did PWD change" check, and fish `--on-variable PWD`.
-  The `agentenv` shell function also re-sources the file after commands that change the config. It uses the same
-  builtins-only resolver as the shims.
-- **What it changes.** It exports `CLAUDE_CONFIG_DIR` / `CODEX_HOME` for the resolved profile and sets
-  `AGENTENV_ACTIVE=<name>`. For `system`, or a folder with no setting, it **unsets** only what it set. It never sets an
-  empty value and never touches a hand-set one.
-- **What it leaves alone.** It does **not** remove credential variables from your interactive shell, since other
-  programs may need them. It warns once when they are present; shims and `exec` remove them for the child.
-- **Interactive shells only.** It is silent elsewhere, including Claude Code's Bash tool snapshot and scripts. It
-  prints one line when the profile changes; `AGENTENV_QUIET=1` silences that, but not label-mismatch warnings.
+```sh
+# >>> agentenv init >>>
+# Added by `agentenv init`. Remove it with: agentenv init --remove
+[ -f "$HOME/.agentenv/shell/agentenv.zsh" ] && . "$HOME/.agentenv/shell/agentenv.zsh"
+# <<< agentenv init <<<
+```
+
+- Idempotent: a file that has the block gets its contents replaced in place when they differ; a file that already loads
+  the hook another way (`source …/shell/agentenv.zsh`, `eval "$(agentenv init -)"`) gets nothing.
+- No other line changes: the rest of the file stays byte for byte the same; it's written atomically with its mode kept;
+  a symlinked file is written at its target.
+- Reversible: `agentenv init --remove` takes out the block and nothing else.
+- Fallback: another shell, or a file that can't be written (read-only, someone else's): nothing is written, and the line
+  to add is printed (and named by `doctor`).
+- `init --print` only prints the line; `init - [<shell>]` prints the hook itself, for `eval`.
 
 ---
 
@@ -286,440 +218,255 @@ How it works:
 
 Rules for every tool and every non-`system` profile:
 
-- **Set** the tool's folder variable to the stored string, and `AGENTENV_PROFILE=<name>`.
-- **Remove** (unset, never blank) the tool's credential variables for `plan` profiles. Blanking isn't enough: an empty
-  variable can still win its place in the credential order.
-  - `auth: "api-key"` or `keepEnv: ["ANTHROPIC_API_KEY"]` lets named variables through.
-  - The value comes from your own environment or the tool's own settings; agentenv never stores keys.
-- **Always remove** the variables that redirect account state: `CLAUDE_SECURESTORAGE_CONFIG_DIR` and `CODEX_SQLITE_HOME`.
-- **Keep** `HOME`, `USER`, `PATH`, `TMPDIR` and everything else.
-  - `USER` matters: it is Claude's Keychain account name.
-  - agentenv never changes `USER` or `HOME`, and never exports an empty value.
-- **`system`:** unset only the variables agentenv manages and change nothing else.
+- **Set** the tool's folder variable to the entry's exact text (section 9), and `AGENTENV_PROFILE=<name>`.
+- **Remove** (unset, never blank) the tool's credential variables, unless the profile's `keep-env` lists them. The
+  values come from your own environment; agentenv never stores keys.
+- **Always remove** the variables that redirect account state: `CLAUDE_SECURESTORAGE_CONFIG_DIR`, `CODEX_SQLITE_HOME`.
+- **Keep** `HOME`, `USER`, `PATH`, `TMPDIR` and everything else (`USER` is Claude's Keychain account name).
+- **`system`:** unset only what agentenv itself exported; a folder variable you set by hand stays.
+- A tool folder that is gone (a real folder deleted, or a link whose folder moved) stops the tool (66); agentenv never
+  makes another one by itself.
 
 ### 6.1 Claude Code
 
-| | |
-| --- | --- |
-| Folder variable | `CLAUDE_CONFIG_DIR=<profile>/claude` |
-| Opt-in | `ANTHROPIC_CONFIG_DIR=<profile>/anthropic` (`isolateConsoleProfiles`) |
-| Removed for `plan` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_IDENTITY_TOKEN`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` |
-| Always removed | `CLAUDE_SECURESTORAGE_CONFIG_DIR` (undocumented; overrides the Keychain entry, see section 9) |
-| Status / sign-in | `claude auth status --json` / `claude auth login` |
+|                  |                                                                                                     |
+| ---------------- | --------------------------------------------------------------------------------------------------- |
+| Folder variable  | `CLAUDE_CONFIG_DIR`                                                                                 |
+| Opt-in           | `ANTHROPIC_CONFIG_DIR` (the profile's `anthropic` entry)                                            |
+| Removed          | its key, token, workload-identity and cloud-provider variables (`tools.ts` keeps the reviewed list) |
+| Always removed   | `CLAUDE_SECURESTORAGE_CONFIG_DIR` (undocumented; overrides the Keychain entry, section 9)           |
+| Status / sign-in | `claude auth status --json` / `claude auth login`                                                   |
 
-**`isolateConsoleProfiles`.** Console sign-ins without an API key live in `~/.config/anthropic`, which is shared by
-every config folder. Setting `ANTHROPIC_CONFIG_DIR` should keep them apart.
-
-- It also changes the `ant` CLI in that process.
-- It is opt-in and untested *(spike)*.
-
-**Credentials from settings files.** `apiKeyHelper`, or an `env` block in the profile's `settings.json` or a project's
-`.claude/settings*.json`, can bring a credential back. `doctor` checks for that, read-only.
-
-**New folders start empty**, so Claude's onboarding runs once.
-
-- `agentenv add <name> --copy-from system` copies, once: `settings.json`, `CLAUDE.md`, `commands/`, `skills/` and `agents/`.
-- It never copies `.claude.json`, `.credentials.json`, `projects/` or history.
-- It warns if the copied `settings.json` holds credential variables or `apiKeyHelper`.
-- It never uses symlinks. Claude refuses a symlinked `.credentials.json`, and symlinks change the path Claude hashes.
+`apiKeyHelper`, or an `env` block in the profile's `settings.json` or a project's `.claude/settings*.json`, can bring a
+credential back; `doctor` checks for that, read-only. New folders start empty; `add <name> --copy-from system` copies
+`settings.json` (cleaned), `CLAUDE.md`, `commands/`, `skills/` and `agents/` once, never sign-ins or history.
 
 ### 6.2 Codex CLI
 
-| | |
-| --- | --- |
-| Folder variable | `CODEX_HOME=<profile>/codex`, created with mode 0700 by `add`. Codex exits if it's missing. |
-| Removed for `plan` | `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `OPENAI_API_KEY`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE` |
-| Always removed | `CODEX_SQLITE_HOME` (would make every profile share one state database) |
-| Status / sign-in | `codex login status` (stderr text plus exit code) / `codex login` |
+|                  |                                                                                    |
+| ---------------- | ---------------------------------------------------------------------------------- |
+| Folder variable  | `CODEX_HOME` (Codex exits if it's missing)                                         |
+| Removed          | `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `OPENAI_API_KEY` and its identity variables |
+| Always removed   | `CODEX_SQLITE_HOME` (would make every profile share one state database)            |
+| Status / sign-in | `codex login status` / `codex login`                                               |
 
-`OPENAI_API_KEY` is removed by default for `plan` profiles, which matches Handoff's rule. The evidence is mixed:
+New real folders get a `config.toml` keeping sign-ins (and MCP sign-ins) in the folder and the daemon off; linked
+folders are never written to, and `doctor` prints the lines to add.
 
-- Codex 0.169.0's stored-login check doesn't read it.
-- It is still a provider's `env_key`, and an earlier reading of the binary listed it as a sign-in source.
+### 6.3 Tool definitions are data
 
-Projects whose own scripts need it inside the agent can add it to `keepEnv` (open question 4).
-
-**New folders get a `config.toml`,** written once and never into adopted folders:
-
-```toml
-# Written by agentenv for profile "work". Safe to edit.
-cli_auth_credentials_store = "file"     # the sign-in lives in this folder's auth.json
-mcp_oauth_credentials_store = "file"    # otherwise MCP sign-ins sit in the OS keyring, shared by every CODEX_HOME
-[features]
-daemon_auto_start = false               # one self-updating daemon per profile is opt-in
-```
-
-For adopted folders, `doctor` prints the missing lines for you to add.
-
-### 6.3 Later tools (experimental, untested)
-
-- **Gemini CLI:** `GEMINI_CLI_HOME=<profile>/gemini`.
-  - Removes `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_CLOUD_PROJECT` and `GOOGLE_APPLICATION_CREDENTIALS`.
-  - Sets `GEMINI_FORCE_FILE_STORAGE=true` whenever `GEMINI_FORCE_ENCRYPTED_FILE_STORAGE` is on. Otherwise every home shares one fixed keychain entry.
-- **Grok CLI:** `GROK_HOME=<profile>/grok`. Removes `XAI_API_KEY`. Where Grok stores its sign-in is undocumented.
-
-### 6.4 Tool definitions are data
-
-```ts
-interface ToolDef {
-  id: string;                         // 'claude'
-  bin: string;                        // the name looked up on PATH and shimmed
-  homeVar: string;                    // 'CLAUDE_CONFIG_DIR'
-  folder: string;                     // profile subfolder: 'claude'
-  seed?: Record<string, string>;      // files written once into new (never adopted) folders
-  optionalVars?: { name: string; folder: string; option: string }[];  // ANTHROPIC_CONFIG_DIR
-  credentialEnv: readonly string[];   // removed for plan profiles
-  alwaysUnset: readonly string[];     // CLAUDE_SECURESTORAGE_CONFIG_DIR, CODEX_SQLITE_HOME
-  forceEnv?: Record<string, string>;  // e.g. Gemini file storage
-  status?: { args: string[]; parser: 'claude-auth-json' | 'codex-login-text' };
-  login?: { args: string[] };
-  testedVersion: string;              // '2.1.325'; doctor warns on older versions
-  keychain?: 'claude-sha256-8';       // how `which` and `remove` name the entries
-  experimental?: boolean;
-}
-```
-
-Parsers are small named functions; everything else is plain data. In v0.1 the table is built in. User-defined tools in
-`config.json` can come later, as the same shape. Shims are generated only for tools found on PATH.
+Each tool is a table entry in `tools.ts` (folder variable, folder name, seed files, credential and always-removed
+variables, status and sign-in commands, tested version). Adding Gemini CLI or Grok CLI means one more entry and tests.
 
 ---
 
-## 7. Commands
+## 7. Commands, and what was ported from rbenv
 
-| Command | What it does | Writes |
-| --- | --- | --- |
-| `init` | Creates the root, config, shims and hook files. Prints the startup-file lines. Spots hand-set `CLAUDE_CONFIG_DIR` / `CODEX_HOME` and suggests `adopt`. Safe to re-run. | root |
-| `add <name> [--label L] [--tools claude,codex] [--copy-from system]` | Creates a profile, or adds tools to one. Folders get mode 0700; Codex gets `config.toml`. | root |
-| `adopt <name> --claude DIR --codex DIR [--label L] [--check]` | Registers existing folders in place, spelled exactly as given. `--check` runs the tools' status commands with that spelling. | `config.json` |
-| `remove <name>` | Unregisters the profile and its trust entries, rules and global setting. **Deletes nothing.** Prints the folders and the Keychain entry names, with the exact commands to delete them yourself. | `config.json` |
-| `rename <old> <new>` | Changes the name only. Folders stay put. | `config.json` |
-| `list` | Profiles, labels, tools, folders, "adopted". `*` marks the current one. | none |
-| `global [<name>\|system]` | Shows or sets the default. | `config.json` |
-| `local [<name>] [--no-file] [--unset]` | Writes `.agentenv` here and trusts it, or records a folder rule (`--no-file`). Prints a hint for `.git/info/exclude` and never edits git files. Refuses if `.agentenv` is a directory. | `.agentenv`, `config.json` |
-| `trust [dir]` | Trusts an existing `.agentenv` after showing its contents and checking its owner and mode. | `config.json` |
-| `label <dir> <label>\|--unset` | Marks a folder tree as work, personal and so on. | `config.json` |
-| `shell [<name>\|--unset]` | Sets `AGENTENV_PROFILE` in this shell. Needs the hook; without it, prints the `export` line. | none |
-| `exec [--profile N] [--] <cmd> [args…]` | Runs a command in a profile (see 7.1). | none |
-| `which [<tool>]` | Like `rbenv which`: the path of the binary the shim runs. | none |
-| `explain [<tool>]` | The real binary, the profile and its source, variables set, variables removed (names only), Keychain names, warnings. | none |
-| `current` (alias `version`) | `work (set by /Users/you/Code/acme/.agentenv)` | none |
-| `status [--system]` | Sign-in state per profile and tool, from the tools' own status commands. | the tools write in profile folders |
-| `login <tool> [--profile N]` | Runs the tool's own sign-in inside the profile. | the tool writes in the profile folder |
-| `doctor [--json]` | Finds leaks and misconfigurations (see 7.3). Exit 0 = fine, 1 = warnings, 2 = problems. | `cache/` |
-| `rehash` | Regenerates shims and hook files and looks the tools up on PATH again. Config changes regenerate them too, but keep each shim's binary; run `rehash` after installing or moving a tool, or after editing `config.json` by hand. | root |
-| `open <app> [--profile N]` | v0.2: desktop app instance per profile (see 7.4). | root |
+| rbenv                                                                                       | agentenv                                                                                                             | Verdict                                                                                                                                                                                              |
+| ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `versions/<v>/` folders                                                                     | `profiles/<name>/` folders                                                                                           | Port.                                                                                                                                                                                                |
+| a version symlinked from elsewhere                                                          | a tool folder linked in (`agentenv link`; `adopt` is another name)                                                   | Adapt: the sign-in is the tool folder, not the profile; the tool runs with the link's text.                                                                                                          |
+| an alias, `versions --skip-aliases`                                                         | `profiles/w -> work`; `profiles --skip-aliases`                                                                      | Port.                                                                                                                                                                                                |
+| `$RBENV_ROOT/version`                                                                       | `$AGENTENV_ROOT/profile`                                                                                             | Port.                                                                                                                                                                                                |
+| `.ruby-version`, any file counts                                                            | `.agentenv`, an approved file counts                                                                                 | Adapt: a downloaded file doesn't switch accounts without you knowing.                                                                                                                                |
+| an unknown version stops, "(set by …)"                                                      | an unknown profile stops (64), "(set by …)"                                                                          | Port; never another account.                                                                                                                                                                         |
+| `RBENV_VERSION`, `RBENV_ROOT`, `RBENV_DIR`, `RBENV_DEBUG`/`--debug`                         | `AGENTENV_PROFILE`, `AGENTENV_ROOT`, `AGENTENV_DIR`, `AGENTENV_DEBUG`/`--debug`                                      | Port.                                                                                                                                                                                                |
+| `RBENV_HOOK_PATH`, `rbenv.d/<cmd>/*.bash`, `hooks <cmd>`                                    | `AGENTENV_HOOK_PATH`, `agentenv.d/<cmd>/*`, plugins' `etc/agentenv.d`, `hooks <cmd>`                                 | Adapt: hooks for `exec` and `rehash` are **run**, never sourced; one can stop the command but not change its variables; none for choosing a profile, so shims, the CLI and the library always agree. |
+| plugins (`rbenv-<cmd>`, `sh-` plugins)                                                      | `agentenv-<cmd>` from `plugins/*/bin`, then PATH; `agentenv-sh-<cmd>`                                                | Port. Built-ins win; relative PATH entries and ones in the current folder are skipped.                                                                                                               |
+| `global`, `local`, `shell` (`--unset`, `shell -`)                                           | the same                                                                                                             | Port.                                                                                                                                                                                                |
+| `version`, `versions [--bare] [--skip-aliases]`                                             | `current`, `profiles [--bare] [--skip-aliases] [--json]` (also `version`, `list`, `versions`)                        | Port.                                                                                                                                                                                                |
+| `version-name`, `version-origin`, `version-file`, `version-file-read`, `version-file-write` | `profile-name`, `profile-origin`, `profile-file`, `profile-file-read`, `profile-file-write` (rbenv's names work too) | Port; `profile-file-write` refuses an unknown profile, and its file isn't approved.                                                                                                                  |
+| `which`, `whence [--path]`, `exec`, `prefix`, `root`, `shims [--short]`                     | the same (`prefix --tool` gives the exact folder a tool gets)                                                        | Port.                                                                                                                                                                                                |
+| `commands [--sh\|--no-sh]`, `completions`, `help [--usage]`, `--version`                    | the same; plugins' `# Summary:`/`# Usage:` and "Provide agentenv completions"                                        | Port.                                                                                                                                                                                                |
+| `rehash` (one at a time)                                                                    | `rehash` (`<root>/lock`)                                                                                             | Port; shims compiled, builtins only.                                                                                                                                                                 |
+| `init` (edits a startup file), `init -`                                                     | `init [<shell>]` (a marked block), `init --remove`, `init -`, `init --print`                                         | Port, reversible.                                                                                                                                                                                    |
+| a checkout's `bin/`, `rbenv-installer`                                                      | `<root>/bin/agentenv` and `libexec/agentenv-<version>/`                                                              | Port (section 11).                                                                                                                                                                                   |
+| `install`/`uninstall` (ruby-build), `rm -rf`                                                | `add`, `login`; `remove`                                                                                             | Adapt: `remove` never deletes a folder that holds a sign-in.                                                                                                                                         |
+| `ruby-` prefix, `GEM_HOME`, `RBENV_ORIG_PATH`, `RBENV_SHELL`, system hook folders           | none                                                                                                                 | Skip.                                                                                                                                                                                                |
+| (none)                                                                                      | `label`, folder rules (`local --no-file`), `status`, `login`, `explain`, `doctor`, `add --copy-from`, `migrate`      | Extras.                                                                                                                                                                                              |
+| (none)                                                                                      | `trust [<dir>] [--unset]`                                                                                            | Extra: approve a file from elsewhere once, after seeing it.                                                                                                                                          |
 
-### 7.1 `exec`
+**Changes** (any command or library call that changes something) take `<root>/lock` (made exclusively; a lock older than
+a minute whose process is gone is replaced), move an old `config.json` first (section 7.1), make the change, then
+regenerate shims and hook files when `shims/` exists. Nothing is written inside a tool folder, real or linked, except
+Codex's seed in a folder `add` has just made.
 
-- **Find the real binary.** `exec` looks on PATH *without* the shims folder, so a shimmed tool isn't processed twice.
-  The command must be an absolute path to a regular file with execute permission. A script needs a `#!` line.
-- **Then replace the process.** All messages are printed first, then `process.execve` replaces agentenv where it exists
-  (Node ≥ 22.15). A failed `execve` on Node 24 aborts with exit 134 and can't be caught, which is why every check comes
-  first.
-- **Fallback.** On older Node, or Windows, it runs `spawn` with signal forwarding and passes the exit code through.
-- **Other commands.** For a command that isn't a known tool (`agentenv exec --profile work -- make test`), it applies
-  the environment for every tool in the profile.
+- `add <name>`: real folders; a held folder of that name left by `remove` is reused, with a warning (its sign-in may
+  still be in it).
+- `link <name> --claude DIR [--codex DIR]`: links, spelled exactly; refuses a missing folder, your normal folder, a
+  folder inside the root and a folder another profile uses; warns about a second spelling of the same folder.
+- `remove <name>`: deletes its links, `label` and `keep-env`, aliases naming it, its approvals and rules, and the global
+  profile if it names it. Its real folders stay (the profile folder becomes held), and the `rm -rf` and Keychain
+  commands are printed for you to run.
+- `rename <old> <new> [--no-alias]`: never moves a real folder. The new name links to old's real folders and takes its
+  links, label, kept variables, rules, approvals and the global profile; the `.agentenv` files agentenv wrote are
+  rewritten. The old name stays as another name for the new one (a held folder, or an alias) unless `--no-alias`.
+- `global`, `local` (writes the file and its approval; `--no-file` writes a rule), `trust`, `label`, `shell`.
 
-### 7.2 `status` and `login`
+### 7.1 `migrate`: from `config.json` to folders
 
-**`status`** runs `claude auth status --json` and `codex login status` with each profile's environment, in parallel.
+It runs by itself at the first change; `agentenv migrate [--dry-run]` does it on purpose or shows the plan. Reads never
+migrate: an old root is read as it is, read-only, until something changes.
 
-- **Claude:** it reads `loggedIn`, `authMethod`, `apiKeySource` and `configDirectory`. That is Claude's own report of
-  which credential wins.
-- **Codex:** it reads the message text, not only the exit code. "Not logged in" and a missing `CODEX_HOME` both exit 1.
-- **Side effects.** Both tools write a little in the profile folder: Claude writes `.claude.json` and `backups/`, Codex
-  writes `tmp/`.
-- **Your normal setup** is checked only with `--system`, because it would run the tools there.
+- **Backup first:** `config-v1.json`, the exact bytes (another name if one exists with other bytes).
+- **Mapping:** a created folder stays where it is; an adopted folder becomes a link with its stored text; a created
+  folder under another name (renamed) becomes a link to it, and its folder is held for the profile; `label`, `keepEnv`
+  and `auth: "api-key"` become `label` and `keep-env`; `isolateConsoleProfiles` becomes an `anthropic` entry; `global`,
+  `trusted`, `rules`, `labels` and non-default settings become the root files (every approval carried over); a folder
+  in `profiles/` no profile used is held, empty; keys this agentenv doesn't know stay only in the backup.
+- **Never moves, copies or writes inside a sign-in folder.**
+- **All or nothing.** It plans every step first and stops, changing nothing, when a step can't be done safely: a created
+  folder spelled differently from where agentenv would spell it now (the root moved), a folder that would be held for
+  one profile and be another profile's own, an `anthropic` folder while isolation is off, a broken or newer
+  `config.json`. Steps go in `migrate.journal` before they happen; an interrupted run is undone by the next one, which
+  starts over. The stub `config.json` is written last; the new layout is read back and must say the same as the old
+  file, or every step is undone.
+- **Idempotent:** a migrated root has nothing to do. Afterwards an older agentenv refuses the stub ("made by a newer
+  agentenv") instead of reading an empty setup.
 
-**`login claude|codex`** runs `claude auth login` or `codex login` in the profile, attached to your terminal.
+### 7.2 `exec`, `status`, `login`, `doctor`
 
-- It refuses for `system` ("run `claude auth login` yourself").
-- It prints the profile and folder first, and warns on a label mismatch.
-- Tip shown: the browser page decides which account you approve, so check which account it shows (or use a private window).
-
-### 7.3 `doctor`
-
-Each check prints a fix for you to run; agentenv never applies one by itself. Names only: **values are never printed.**
-
-**Install**
-
-- The shims are first on PATH for each tool. The output names the folder that wins otherwise.
-- A note that shell aliases and functions bypass shims. `doctor` runs as a child process and can't see them, so it tells you to check `type claude`.
-- Another `agentenv` binary shadows this one.
-- Shims are stale compared with `config.json`.
-
-**Environment**
-
-- `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is set globally: in this environment, or in GUI apps through `launchctl getenv` on macOS.
-  `doctor` may search your startup files *read-only* for these names, and prints file and line only.
-- Credential variables are present, and which ones shims will remove.
-- `CLAUDE_SECURESTORAGE_CONFIG_DIR` or `CODEX_SQLITE_HOME` is set.
-- An empty, relative or `~` value is in use.
-
-**Per profile**
-
-- Each folder exists, with mode 0700, owned by you, with no symlinks in or to it.
-- Two profiles share a folder or nest inside each other.
-- The same folder is spelled two ways. That gives different Claude logins over the same files.
-- A Codex `config.toml` is missing the file-store lines or the daemon setting.
-- `apiKeyHelper` or `env` credentials are in the profile's `settings.json` or the current project's `.claude/settings*.json`.
-
-**Shared logins (without reading the Keychain)**
-
-- `CLAUDE_SECURESTORAGE_CONFIG_DIR` set: every profile uses one login.
-- Codex `mcp_oauth_credentials_store` not `file`: MCP sign-ins are shared by every `CODEX_HOME`.
-- A macOS managed configuration for `com.openai.codex` that forces a store mode.
-- Console sign-ins without an API key are shared unless `isolateConsoleProfiles` is on.
-- Claude keeps a few files in `~/.claude` for every profile: `.device-keys.json`, `state/unattended-serving-consent.json`
-  and `state/settings-review.json`. This is reported as information.
-
-**Versions**
-
-- Claude older than 2.1.325: the Keychain keying is unverified there. Codex older than 0.169.0.
-- Version probes run with `CODEX_HOME` set to `cache/`, because every Codex launch writes `$CODEX_HOME/tmp`.
-
-**Folders**
-
-- Untrusted or invalid `.agentenv` files on the way up.
-- Pins that name unknown profiles.
-- A label mismatch here.
-
-### 7.4 Desktop apps (v0.2, *spike* first, macOS)
-
-**Claude Desktop**
-
-```sh
-open -n -a Claude.app --env CLAUDE_CONFIG_DIR=<p>/claude --args --user-data-dir=<p>/claude-desktop
-```
-
-- Signed builds ignore `CLAUDE_USER_DATA_DIR`.
-- Deep links go to the instance that registered last, so sign in with the other instances closed.
-- Third-party inference mode may override the user-data folder; detect it and warn.
-
-**ChatGPT / Codex desktop** (bundle id `com.openai.codex`)
-
-```sh
-open -n -b com.openai.codex --env CODEX_HOME=<p>/codex --env CODEX_ELECTRON_USER_DATA_PATH=<p>/codex-desktop --args --user-data-dir=<p>/codex-desktop
-```
-
-- Create both folders with mode 0700 first.
-- Don't use `codex app`; there is no sign that it passes `CODEX_HOME` on.
-- This mirrors the app's own internal demo launcher, so check the app version and fall back gracefully.
-
-**`system`** is a plain `open -a`.
+- `exec [--profile N] [--] <cmd>`: the same choice as a shim (for a known tool) or every tool of the profile (anything
+  else); exit codes and signals pass through; `exec` hooks run just before it execs.
+- `status` runs each tool's own status command per profile folder; `login` runs the tool's own sign-in inside one.
+- `doctor` checks the install (shims first on PATH, the command, the startup-file block), the environment, each profile
+  (broken or relative links, held folders no profile uses, alias loops and chains, two profiles on one folder outside an
+  alias, modes, settings that bring a key back), the root files, approvals on the way up, and tool versions. It never
+  fixes anything itself and never prints a credential value.
 
 ---
 
 ## 8. Safety rules
 
-1. **Writes.** agentenv writes only in `AGENTENV_ROOT` and, through `local`, a `.agentenv` file. It never writes to
-   `~/.claude*`, `~/.codex*`, startup files, `launchctl`, `.gitignore` or git excludes, a project's `.claude/`,
-   `CLAUDE.md` or `AGENTS.md`, or `~/.local/bin`.
-   - The promise says "agentenv never writes to your setup", not "nothing does". Claude itself writes a few machine-wide files in `~/.claude`.
-2. **Credentials.** It never reads credential files (`.credentials.json`, `auth.json`, `~/.config/anthropic/credentials`)
-   or the Keychain, and never runs `security`. Sign-in state comes only from the tools' own status commands.
-   Values of credential variables are never printed or logged.
+1. **Writes.** agentenv writes only in `AGENTENV_ROOT`, a `.agentenv` file through `local`, and its one marked block in
+   your shell's startup file through `init`. It never writes to `~/.claude*`, `~/.codex*`, `launchctl`, `.gitignore` or
+   git excludes, a project's `.claude/`, `CLAUDE.md` or `AGENTS.md`, or `~/.local/bin`.
+2. **Credentials.** It never reads credential files or the Keychain, and never runs `security`. Sign-in state comes only
+   from the tools' own status commands. Values of credential variables are never printed or logged.
 3. **Sign-in.** It never signs in or out on its own. `login` starts the tool's own flow when you ask.
-4. **`.agentenv` files are data.** They are validated and must be trusted. Nothing from a project folder is ever executed or sourced.
-5. **Generated shell code** contains only names matching the name pattern and normalized absolute paths, single-quoted.
-6. **Profile folders.** Mode 0700. No symlinks in or to them.
-7. **Loud failures.** An unknown profile, a missing folder or a missing tool stops with an error. agentenv never falls
-   back to another account.
-8. **Removal deletes nothing.** `remove` prints the commands; it doesn't run them.
-9. **Undo.** Remove the startup-file line. Profile folders stay until you delete them.
+4. **`.agentenv` files are data.** They are validated and must be approved. Nothing from a project folder is executed.
+5. **Generated shell code** contains only valid names and checked absolute paths, single-quoted.
+6. **Folders.** Real folders are mode 0700 and never symlinks inside; a linked folder is an absolute path to a folder,
+   used by its text (section 9).
+7. **Loud failures.** An unknown profile (64), a profile without a tool asked for by name (65), a missing or broken
+   folder (66): agentenv never falls back to another account.
+8. **Removal deletes nothing of yours.** `remove` holds real folders and prints the commands; it doesn't run them.
+9. **Undo.** `agentenv init --remove`, then delete the root.
 
 ---
 
-## 9. Keychain and shared-store caveats
+## 9. The spelling of a linked folder, and Keychain caveats
 
-| Fact (verified unless marked) | What agentenv does |
-| --- | --- |
-| **Claude names its Keychain entries from the folder string.** Each folder uses two entries: `Claude Code-credentials-<h>` (the login) and `Claude Code-<h>` (an older Console API key). `h` is the first 8 hex characters of sha256 of the exact `CLAUDE_CONFIG_DIR` text (NFC); symlinks, a trailing `/` and `~` are not normalized. Unset gives the unsuffixed names. | Keep one stored spelling forever and emit only that. `system` unsets the variable. Never set `~/.claude` or `""`. `which` shows both names, computed from the string, never read. |
-| **The Keychain account is `$USER`,** or `claude-code-user` when USER contains other characters. | Never change `USER`. Handoff's allow-list must pass it through. |
-| **`CLAUDE_SECURESTORAGE_CONFIG_DIR`** (undocumented) overrides which entry is used. Empty means the default login. | Always removed for non-`system` profiles. `doctor` flags it. Re-tested on every new Claude version. |
-| **Claude never deletes old entries.** | `remove` prints `security delete-generic-password -a '<account>' -s 'Claude Code-credentials-<h>'` and the same for `Claude Code-<h>`, for you to run. |
-| **Claude refuses a symlinked `.credentials.json`,** which is used on Linux and Windows and as the macOS fallback. | Every profile signs in once. Logins are never shared by symlink. |
-| **Codex's default sign-in store is `CODEX_HOME/auth.json`.** The keyring key uses the *resolved* path, so a symlink shares its target's login. | Seed `cli_auth_credentials_store = "file"`. No symlinks in profiles. |
-| **Codex MCP sign-ins default to `auto`.** They go to the keyring, keyed by server name and URL only, and are shared across homes. | Seed `mcp_oauth_credentials_store = "file"`. The README says your normal `~/.codex` still uses the shared keyring. |
-| **A managed config (`com.openai.codex`)** can force a store mode. | `doctor` warns. |
-| **Console sign-ins without an API key** live in the Anthropic config folder, shared by every config folder. | Opt-in `isolateConsoleProfiles` *(spike)*. Until then `doctor` warns. |
-| **Gemini encrypted storage** uses one fixed keychain entry *(unverified)*. | Force file storage (v0.2). |
+Claude names its Keychain item from the literal `CLAUDE_CONFIG_DIR` text. So:
 
-Tests never sign in, so they never create Keychain entries (section 12).
+- **Writing a link:** the symlink's text is the folder exactly as given (`~` expanded, never resolved or normalized; it
+  must be absolute, with no `..`, quote or line break).
+- **Reading it:** `readlink`, never `realpath`. That text is the tool's folder variable, byte for byte: in the library,
+  baked into the shims and hook files, in `which`, `explain` and `prefix --tool`. The tool never sees the link itself, so
+  Claude's refusal of a symlinked `.credentials.json` and Codex's resolving of symlinks don't come into it.
+- **A real folder** is spelled `<realRoot>/profiles/<name>/<tool>` (the root with symlinks resolved).
+- **Broken:** a link whose text is relative, fails the check, or points at nothing stops the tool (66); `doctor` says
+  how to fix it. agentenv never works out another spelling.
+- **Moving the root** changes its real folders' spelling (Claude asks you to sign in again there); linked folders don't
+  change.
+
+| Fact (verified unless marked)                                                                                                                                                | What agentenv does                                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Claude's two Keychain entries per folder are `Claude Code-credentials-<h>` and `Claude Code-<h>`, `h` = the first 8 hex characters of sha256 of the exact folder text (NFC). | Keep one spelling forever; `explain` shows the names, computed, never read. |
+| The Keychain account is `$USER` (or `claude-code-user`).                                                                                                                     | Never change `USER`.                                                        |
+| `CLAUDE_SECURESTORAGE_CONFIG_DIR` (undocumented) overrides which entry is used.                                                                                              | Always removed; `doctor` flags it.                                          |
+| Claude never deletes old entries.                                                                                                                                            | `remove` prints the `security delete-generic-password` commands for you.    |
+| Codex's keyring key uses the resolved path.                                                                                                                                  | Seed file storage in new Codex folders.                                     |
+| Codex MCP sign-ins default to the shared keyring.                                                                                                                            | Seed `mcp_oauth_credentials_store = "file"`.                                |
+| Console sign-ins without an API key are shared by every config folder.                                                                                                       | Opt-in `anthropic` entry _(spike)_; `doctor` notes it.                      |
 
 ---
 
-## 10. Library API (for Handoff)
+## 10. Library API
 
-`import { … } from "agentenv"`. Handoff's service bans `*Sync` file and process calls, so everything that touches disk
-is async. Nothing reads `process.env` or global state unless you pass it. Nothing spawns processes.
+`import { … } from "agentenv"`. Everything that touches the disk is async; nothing spawns processes; nothing mutates
+`process.env`. Pass `root` and `env`/`base` explicitly to keep `~/.agentenv` and `process.env` out of it.
 
-```ts
-export type ToolId = 'claude' | 'codex';
-export type Source =
-  | { kind: 'env' }                              // AGENTENV_PROFILE
-  | { kind: 'hand-set'; variable: string }
-  | { kind: 'pin'; file: string }
-  | { kind: 'rule'; folder: string }
-  | { kind: 'global' }
-  | { kind: 'default' };                         // system
-export interface Resolution { profile: string; source: Source; label?: string; folderLabel?: string; warnings: Warning[] }
-export interface EnvPlan { set: Record<string, string>; unset: string[]; env: Record<string, string>; warnings: Warning[] }
-
-export function resolveProfile(dir: string, opts?: { env?: Env; root?: string; tool?: ToolId }): Promise<Resolution>;
-export function envFor(profile: string, tool: ToolId | ToolId[], opts?: { base?: Env; root?: string }): Promise<EnvPlan>;
-export function createProfile(name: string, opts?: { root?: string; label?: string; tools?: ToolId[] }): Promise<Profile>;
-export function adoptProfile(name: string, dirs: Partial<Record<ToolId, string>>, opts?: { root?: string; label?: string }): Promise<Profile>;
-export function loadConfig(opts?: { root?: string }): Promise<Config>;
-export function keychainNames(claudeDir: string | undefined, user?: string): { services: string[]; account: string };
-export const TOOLS: Readonly<Record<ToolId, ToolDef>>;
-export const CREDENTIAL_ENV: Readonly<Record<ToolId, readonly string[]>>;
-export const ACCOUNT_SELECTOR_ENV: readonly string[];
-// CLAUDE_CONFIG_DIR, CLAUDE_SECURESTORAGE_CONFIG_DIR, ANTHROPIC_CONFIG_DIR, ANTHROPIC_PROFILE, CODEX_HOME, CODEX_SQLITE_HOME
-```
-
-- **`envFor`.** `base` defaults to `process.env` for the CLI; Handoff passes its allow-listed environment. The returned
-  `env` never contains an empty value for a managed variable. Codex's folder is created before the function returns.
-- **Shared lists.** Handoff imports `CREDENTIAL_ENV` instead of keeping its own strip list (mvp-plan 4.3 rule 9), so
-  the lists can't drift.
-- **Handoff's allow-list** keeps `USER` and `HOME`, and never includes `CLAUDE_SECURESTORAGE_CONFIG_DIR`.
-- **Real binaries.** Handoff calls the tools by absolute path, not through shims. It adds its own lines to each
-  account's Codex `config.toml` (`[mcp_servers.handoff]`, disabled features); `createProfile`'s seed is the base.
-- **`root`** lets Handoff keep accounts in its own data folder or share `~/.agentenv` (open question 6).
+- **Reading:** `loadSetup({ root })` reads the layout (or an old `config.json`, read-only) into a `Setup`: profiles
+  (each tool's folder as `{ dir, kind: 'real' | 'link', broken? }`, aliases, `label`, `keepEnv`), the global profile,
+  approvals, rules, folder labels, settings. `listProfiles(setup, { skipAliases })`, `toolFolder` (the exact text),
+  `keepsCredentials`, `namedBy` (everything that names a profile: its entries, Console folder, label, kept variables,
+  approvals, rules, aliases, global), `trustedPin`.
+- **Choosing and running:** `resolveProfile(dir, { env, root, tool, setup })` (with `passedOver` when a profile had no
+  folder for the tool), `envFor(profile, tool, { base, root, setup, announceProfile })`, `planEnv`.
+- **Changing** (each under the lock, migrating an old root first, regenerating shims when the root has them):
+  `createProfile`, `linkProfile`, `unlinkTool(name, tool, { expect })` (deletes one link, and the profile folder if
+  nothing is left, only while it's a link with that text; never a real folder), `removeProfile`, `renameProfile`,
+  `pinFolder`, `unpinFolder`, `migrate({ dryRun })`.
+- **Installing:** `installCommand({ root, from })` (copies a build folder holding `package.json` and `dist/`; never
+  over a newer one or a `bin/agentenv` that isn't its launcher; keeps one previous build), `installedVersion`,
+  `rehash({ root, env })` (the shims and hook files, never over a newer version's), `initShell({ home, shell, root,
+env })`, `removeShellInit`, `findShellInit`.
+- **Lists:** `CREDENTIAL_ENV`, `FLAGGED_ENV`, `ACCOUNT_SELECTOR_ENV`, `AGENTENV_STATE_ENV` (variables that carry
+  agentenv's state into a tool: `AGENTENV_PROFILE`, `AGENTENV_ACTIVE`, `AGENTENV_DIR`, `AGENTENV_PROFILE_OLD`) and
+  `AGENTENV_CONTROL_ENV` (variables that steer agentenv itself: `AGENTENV_ROOT`, `AGENTENV_HOOK_PATH`,
+  `AGENTENV_DEBUG`, `AGENTENV_ALLOW_MISMATCH`, `AGENTENV_QUIET`): an app that runs tools by itself keeps both out of
+  the tools' environment.
+- **Shim helpers:** `isShim`, `bakedRealPath`, `SHIM_MARKER`, `shimsDir`, for apps that run tools by full path.
+- **Errors:** `AgentenvError` with a stable `code` and exit code: `unknown-profile`, `tool-not-in-profile`,
+  `missing-folder`, `broken-entry`, `bad-config`, `newer-config`, `folder-in-use`, `system-folder`, `inside-root`,
+  `tool-exists`, `exists`, `protected-folder`, `locked`, `migration-stopped`, and others.
 
 ---
 
 ## 11. Packaging
 
-- **npm:** published as `agentenv` (unscoped; the name was free on 2026-11-15). Don't publish without the user's go-ahead.
-  ESM only (`"type": "module"`), `bin: { "agentenv": "dist/cli.js" }`.
-- **Exports:** `"."` (library) with `.d.ts` files.
-- **Build:** TypeScript compiled with `tsc` to `dist/`.
-- **Zero runtime dependencies:** only `node:util` (`parseArgs`), `node:fs/promises`, `node:crypto`, `node:path` and
-  `node:child_process`.
-- **Dev tools:** `typescript`, `vitest`, `eslint` and `prettier`, run with `corepack pnpm`.
-- **`engines.node`:** `>=22` (Node 20 reached end of life in April 2026). `exec` uses `process.execve` from 22.15 and
-  falls back to `spawn` before that.
-- **Later:** a Homebrew formula (a single-file bundle plus `node`). Windows comes with v0.2+.
-- **Layout:** `src/{cli,index,tools,config,resolve,env,paths,keychain,doctor}.ts`,
-  `src/gen/{shim,hook-zsh,hook-bash,hook-fish}.ts`, `test/`, `docs/`.
+- **npm:** published as `agentenv` (not yet). ESM only, `bin: { "agentenv": "dist/cli.js" }`, zero runtime
+  dependencies (Node built-ins only), `engines.node >= 22`.
+- **The command in the root:** `installCommand` copies a build to `libexec/agentenv-<version>/` and writes
+  `bin/agentenv`, a `sh` launcher that runs it with the first `node` 22 or newer on PATH outside agentenv's folders;
+  without one it says "agentenv: its commands need Node.js 22 or newer. Your folders still pick accounts without them."
+  and exits 69. The shims and hook need no Node. No admin rights.
+- **Later:** a Homebrew formula; Windows (no shims or links there yet).
 
 ---
 
 ## 12. Testing
 
-**Sandbox helper.** Every test that runs a process uses `sandbox()`. Its environment is built from an allow-list and
-never inherited. It contains:
+Every test runs in a temp `HOME` and root (`sandbox()` refuses the real home) with fake `claude` and `codex` that print
+their argv and environment as JSON, and stand-ins for `security` and `launchctl`.
 
-- temp `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `TMPDIR`, `CLAUDE_CODE_TMPDIR`, `AGENTENV_ROOT`, plus `USER`;
-- `DISABLE_AUTOUPDATER=1`;
-- `PATH = <sandbox>/stub-bin:<fake tools>:/usr/bin:/bin`;
-- no `CLAUDE_SECURESTORAGE_CONFIG_DIR`;
-- a hard guard: abort if `HOME` equals the real home directory.
-
-Tests never use `env -i` without `HOME`: Codex would then write under the real home.
-
-**The stand-in `security`** sits in `stub-bin`. Claude finds `security` through PATH.
-
-- It logs its arguments and answers "item not found".
-- It fails the test if a non-`system` profile asks for an unsuffixed `Claude Code-credentials` or `Claude Code` entry.
-- It can't catch Codex, which calls the keyring directly. So Codex always runs in file mode: through the seeded
-  `config.toml`, or `-c cli_auth_credentials_store="file" -c mcp_oauth_credentials_store="file"`. Keyring and `auto`
-  modes are never tested.
-
-**Layers**
-
-1. **Unit.**
-   - Precedence table (each source, ties, nested runs).
-   - Path validation: empty, relative, `~`, trailing `/`, `..`, quote, newline.
-   - Pin parsing: comments, a final line without a newline, the 10-line limit, invalid names, control characters.
-   - Env plans: removed, never blanked; `keepEnv`; `system`.
-   - `keychainNames` against vectors from `printf %s <path> | shasum -a 256`.
-2. **Shims.**
-   - Run generated shims under `/bin/sh`, `bash`, `zsh` and (Linux) `dash` against fake `claude` / `codex` that print argv and env as JSON.
-   - Cover: every precedence case; a hand-set value respected; an empty value removed; an untrusted pin warned about and ignored; an `.agentenv/` *directory* ignored silently; label mismatch in warn and block modes; an unknown profile exits 64; a missing folder exits 66; `USER` and `HOME` kept.
-   - Static checks: `sh -n`, and no `$(` or backtick.
-   - Timing is reported, not gated.
-3. **Hook.** Interactive zsh, bash and fish with a temp `ZDOTDIR` and so on, run through `cd` sequences. Variables
-   are set and unset (never blanked), hand-set values are left alone, and nothing prints in non-interactive shells.
-4. **`exec`.**
-   - A missing binary, no execute bit, or a script without `#!` gives a clean error, never exit 134.
-   - Exit codes and signals pass through.
-   - The real binary is found outside the shims folder.
-5. **No-footprint test (required in CI).**
-   - Seed the fake `HOME` with decoy `~/.claude/`, `~/.claude.json`, `~/.codex/`, `~/.zshrc`, `~/.bashrc`, and a project with `.claude/`, `CLAUDE.md` and `AGENTS.md`.
-   - Fingerprint everything (path, type, size, mode, mtime, sha256).
-   - Run the whole CLI flow with fake tools: `init, add, adopt, local, trust, label, exec, which, status, doctor, rehash, rename, remove`.
-   - Only changes under `AGENTENV_ROOT`, plus the `.agentenv` that `local` wrote, are allowed.
-6. **Real tools (opt-in: `AGENTENV_REAL_TOOLS=1`, locally and on CI machines that have them).**
-   - `claude --version`.
-   - `claude auth status --json` with the stand-in `security`: assert the exact service names equal `keychainNames(dir)`, and that only `.claude.json` and `backups/` appear in the profile folder.
-   - `codex login status` in file mode: "Not logged in", exit 1, only `tmp/` appears.
-   - Never a real sign-in.
-
-**CI:** macOS and Linux, Node 20, 22 and 24.
+1. **Unit:** names and paths, pin parsing, env plans, `keychainNames` vectors, the old config parser.
+2. **Layout:** each entry kind (real, link, alias by name and by path, held with and without a name, broken: relative,
+   dangling, `..`), root files with comments and bad lines, an old `config.json` read with nothing written; link texts
+   with a space, NFD and NFC letters, a trailing slash and a symlinked folder in the path coming back unchanged
+   (`keychainNames` equal); a real folder under the real root when the root is a symlink.
+3. **Choosing,** in Node and in shims under `sh`, `bash`, `zsh` and `dash`: each source, approvals (unapproved skipped
+   with the warning, `local`'s file counting at once, `trust`, a changed name), a profile speaking only for its tools,
+   nested runs, `AGENTENV_DIR`, `AGENTENV_DEBUG` (no values), unknown 64, broken 66. Static checks: `sh -n`, no `$(` or
+   backtick.
+4. **Changes:** add, link (each refusal), remove (held, printed commands), rename (real folders stay, the old name
+   works), unlink (a real folder and a changed text refused, the lock), namedBy; shims regenerated only when they exist,
+   never over a newer version's.
+5. **`init`:** each shell and file, appended once, replaced in place, every other byte kept, mode kept, a symlinked
+   file, an own line, `--remove`, a read-only file, `--print`.
+6. **`install`:** the launcher with a `node` 22, a `node` 20 and none; a newer build kept; one previous build; a
+   `bin/agentenv` from elsewhere untouched.
+7. **Migration:** each mapping row, each stop case changing nothing, an interruption after each journal step, idempotence,
+   the backup's bytes, the stub refused by the old parser, no tool folder changed.
+8. **CLI:** each command and alias, help, completions, a plugin and an `sh-` plugin, a hook that stops `exec`.
+9. **No footprint (required):** the whole flow from an old setup, with `link`, `migrate`, `rename` and `remove`, changes
+   only the root and the `.agentenv` that `local` wrote.
+10. **Real tools (opt-in, `AGENTENV_REAL_TOOLS=1`):** status commands against real `claude` and `codex`; never a sign-in.
 
 ---
 
-## 13. README pitch (draft)
+## 13. Open questions and spikes
 
-> **agentenv: rbenv for AI agent accounts.**
-> Keep your personal and work Claude Code and Codex logins apart, per folder or per shell,
-> without touching `~/.claude`, `~/.codex` or your shell setup.
->
-> ```sh
-> cd ~/work/acme && claude     # work account
-> cd ~/side-project && claude  # personal account, at the same time
-> ```
->
-> - **Your setup stays yours.** agentenv never edits `~/.claude`, `~/.codex`, your startup files or your projects.
->   Each account lives in its own folder; your normal setup is the `system` profile.
-> - **No surprise logins.** It removes API-key variables that would silently override the account you picked,
->   and `agentenv doctor` finds the ways logins leak between accounts.
-> - **Fast and boring.** Shims are tiny `sh` scripts with no Node on the hot path. They work in terminals, IDEs,
->   scripts and agents that start other agents.
-> - **Never touches credentials.** Each tool signs itself in; agentenv just points it at the right folder.
-> - **A library too.** `resolveProfile`, `envFor`, `createProfile` for apps such as Handoff.
->
-> How it differs:
-> - cc-switch rewrites your live config.
-> - ccs shares settings by symlink.
-> - claude-swap and aisw swap credentials in place.
-> - mise and direnv need files in each project and don't remove conflicting credentials.
-
----
-
-## 14. Open questions and spikes
-
-**Open questions for the user**
-
-1. **Pin file name.** Keep `.agentenv`, or use `.agentenv-profile`? The other `agentenv` tool creates `.agentenv/` folders.
-2. **Root folder.** Keep `~/.agentenv`, or use XDG paths (`~/.config/agentenv`, `~/.local/share/agentenv`)?
-3. **The word "profile".** Codex uses it for config layers. Alternatives: "account", "identity".
-4. **`OPENAI_API_KEY`.** Remove it by default for `plan` profiles (current draft), or only warn?
-5. **Node version.** Decided: `>=22` (Node 20 is end-of-life).
-6. **Handoff's root.** Should Handoff share `~/.agentenv` profiles or keep its own root?
-7. **Keychain clean-up.** Should `remove` ever delete Keychain entries after a typed confirmation, or only print the commands (current draft)?
-8. **Hand-set variables.** Should they win over folder rules by default (current draft), or should agentenv override them?
-
-**Spikes before claiming support**
-
-- `claude doctor` / `claude update` with shims first on PATH.
-- `ANTHROPIC_CONFIG_DIR` isolation with a real Console sign-in.
-- Codex credential-variable precedence with a real sign-in.
-- Whether `AGENTENV_PROFILE` survives `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`.
-- Codex daemon start and stop with a long `CODEX_HOME`. Its socket goes in `/private/tmp/codex-daemon-<uid>`.
-- Both desktop launches.
-- Linux in CI.
-- Windows: `CLAUDE_SECURESTORAGE_CONFIG_DIR` set equal to `CLAUDE_CONFIG_DIR`, and MSIX apps.
-
-**Build order for v0.1**
-
-1. `paths`, `config`, `tools` and `resolve`, with unit tests.
-2. `env` and `exec`.
-3. The shim generator and `rehash`, with shim tests.
-4. `add`, `adopt`, `remove`, `list`, `global`, `local`, `trust`, `label`, `which`, `current`.
-5. `status`, `login`, `doctor`.
-6. The zsh, bash and fish hooks and `shell`.
-7. The no-footprint test in CI.
-8. README.
+1. _(spike)_ Does Claude keep Console sign-ins apart with `ANTHROPIC_CONFIG_DIR`?
+2. Hooks can stop a command but not change its variables (rbenv's sourced hooks can). Is that enough for plugins?
+3. Windows: a shim format, and links (symlinks need privileges there).
+4. A whole profile kept outside the root (only tool folders are linked today).
+5. Should a `.agentenv` be able to name a profile per tool (today one name speaks for every tool it has)?
+6. Two profiles of the same tool on one project (noted 2026-11-17). Example: work starts in a project on a personal
+   Claude profile and must move to a work Claude profile, in the same folder. `AGENTENV_PROFILE` and
+   `exec --profile` already beat a folder's `.agentenv`, so one after the other may already work. Open: two profiles
+   working at the same time in one folder (separate git worktrees or a second clone, each with its own
+   `.agentenv`); whether a `.agentenv` should allow more than one profile (a default plus an allowed list); and that
+   a conversation can't be resumed across profiles (each keeps its history in its own folder), so whoever takes over
+   needs written notes.

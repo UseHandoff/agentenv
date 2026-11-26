@@ -1,12 +1,14 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 
-import { readConfig, saveConfig, type Config } from '../config.js';
-import { AgentenvError, EXIT, type Warning } from '../errors.js';
-import { rehash, staleFiles, type RehashResult } from '../rehash.js';
-import { TOOLS } from '../tools.js';
-import type { Env } from '../types.js';
+import { change } from '../change.ts';
+import { AgentenvError, EXIT, type Warning } from '../errors.ts';
+import { rehash, staleFiles, type RehashResult } from '../rehash.ts';
+import type { Setup } from '../setup-model.ts';
+import { readConfigFile, readLayout } from '../store.ts';
+import { TOOLS } from '../tools.ts';
+import type { Env } from '../types.ts';
 
-export { shellQuote as shq } from '../text.js';
+export { shellQuote as shq } from '../text.ts';
 
 export interface Ctx {
   env: Env;
@@ -23,27 +25,78 @@ export interface Ctx {
   err: (text: string) => void;
 }
 
-/** One usage line per command, shown by `agentenv <command> --help` and with option errors. */
+/** One usage line per command, shown by `agentenv <command> --help`, `agentenv help` and with option errors. */
 export const USAGE: Readonly<Record<string, string>> = {
-  init: 'agentenv init',
+  init: 'agentenv init [<shell>] [--remove] [--print] [--no-rehash]   (agentenv init - [<shell>] prints the hook)',
   add: 'agentenv add <name> [--label L] [--tools claude,codex] [--copy-from system|<profile>]',
-  adopt: 'agentenv adopt <name> --claude DIR [--codex DIR] [--label L] [--check]',
+  link: 'agentenv link <name> --claude DIR [--codex DIR] [--label L] [--check]   (also: agentenv adopt)',
   remove: 'agentenv remove <name>',
-  rename: 'agentenv rename <old> <new>',
-  list: 'agentenv list [--json]   (also: agentenv versions)',
+  rename: 'agentenv rename <old> <new> [--no-alias]',
+  profiles: 'agentenv profiles [--bare] [--skip-aliases] [--json]   (also: agentenv list, agentenv versions)',
   rehash: 'agentenv rehash',
+  migrate: 'agentenv migrate [--dry-run]',
   global: 'agentenv global [<name>|system] [--unset]',
   local: 'agentenv local [<name>] [--no-file] [--unset]',
   trust: 'agentenv trust [<dir>] [--unset]',
   label: 'agentenv label [<dir> <label> | <dir> --unset]',
-  shell: 'agentenv shell [<name>|--unset] [--fish]',
+  shell: 'agentenv shell [<name>|-|--unset] [--fish]',
   exec: 'agentenv exec [--profile|-p <name>] [--] <command> [args…]',
   login: 'agentenv login claude|codex [--profile|-p <name>]',
   current: 'agentenv current   (also: agentenv version)',
+  'profile-name': 'agentenv profile-name   (also: agentenv version-name)',
+  'profile-origin': 'agentenv profile-origin   (also: agentenv version-origin)',
+  'profile-file': 'agentenv profile-file [<dir>]   (also: agentenv version-file)',
+  'profile-file-read': 'agentenv profile-file-read <file>   (also: agentenv version-file-read)',
+  'profile-file-write': 'agentenv profile-file-write <file> <name>   (also: agentenv version-file-write)',
   which: 'agentenv which [claude|codex] [--verbose]',
+  whence: 'agentenv whence [--path] <claude|codex>',
+  prefix: 'agentenv prefix [<name>] [--tool claude|codex]',
+  root: 'agentenv root',
+  shims: 'agentenv shims [--short]',
   explain: 'agentenv explain [claude|codex]',
   status: 'agentenv status [--system] [--json]',
   doctor: 'agentenv doctor [--json] [--no-versions]',
+  commands: 'agentenv commands [--sh|--no-sh]',
+  completions: 'agentenv completions <command>',
+  help: 'agentenv help [--usage] [<command>]',
+  hooks: 'agentenv hooks <command>',
+};
+
+/** One line per command for `agentenv help`. */
+export const SUMMARY: Readonly<Record<string, string>> = {
+  init: 'Set up the root, shims and hook files, and load the hook from your shell startup file',
+  add: 'Create a profile (one folder per tool), or add tools to one',
+  link: 'Link a tool folder you already have into a profile, in place',
+  remove: 'Remove a profile (its real folders stay, held; nothing of yours is deleted)',
+  rename: 'Rename a profile (folders never move; the old name keeps working)',
+  profiles: 'List profiles and other names (* = current)',
+  rehash: 'Regenerate shims and hook files, and look the tools up on PATH again',
+  migrate: 'Move an old config.json setup to folders (it also happens at the first change)',
+  global: 'Show or set the global profile',
+  local: 'Pin this folder: writes .agentenv and approves it (or a folder rule)',
+  trust: 'Approve an .agentenv file you got from elsewhere',
+  label: 'Mark a folder tree as work, personal…',
+  shell: 'Use a profile in this shell (needs the hook)',
+  exec: 'Run a command in a profile',
+  login: "Run the tool's own sign-in inside a profile",
+  current: 'The profile here, and why',
+  'profile-name': 'The profile here (name only)',
+  'profile-origin': 'Why: the file or variable that set it',
+  'profile-file': 'The .agentenv file that applies here',
+  'profile-file-read': 'The profile an .agentenv file names',
+  'profile-file-write': 'Write an .agentenv file (an approved one: use local)',
+  which: 'The binary a shim runs',
+  whence: 'Profiles that have a folder for a tool',
+  prefix: "A profile's folder, or the exact folder a tool gets",
+  root: "agentenv's own folder",
+  shims: 'The shims',
+  explain: 'Binary, profile and why, variables set and removed, Keychain names',
+  status: 'Sign-in state per profile, from the tools themselves',
+  doctor: 'Find leaks and misconfigurations',
+  commands: 'All commands',
+  completions: "A command's completions",
+  help: 'Help for a command',
+  hooks: 'Hook scripts for a command',
 };
 
 export function warn(ctx: Ctx, message: string): void {
@@ -52,6 +105,11 @@ export function warn(ctx: Ctx, message: string): void {
 
 export function note(ctx: Ctx, message: string): void {
   ctx.err(`agentenv: ${message}`);
+}
+
+/** A step of the decision on stderr, with --debug or AGENTENV_DEBUG (names and folder paths only). */
+export function debug(ctx: Ctx, message: string): void {
+  if (ctx.env.AGENTENV_DEBUG) ctx.err(`agentenv: debug: ${message}`);
 }
 
 export function printWarnings(ctx: Ctx, warnings: readonly Warning[]): void {
@@ -88,16 +146,24 @@ export function parse<O extends Options>(ctx: Ctx, args: string[], options: O, m
   return parsed;
 }
 
-export async function load(ctx: Ctx): Promise<{ config: Config; exists: boolean }> {
-  return readConfig(ctx.root);
+/**
+ * Reads the setup. `exists`: agentenv is set up here. An old config.json setup is read as it is, with one line
+ * saying it moves to folders at its next change.
+ */
+export async function load(ctx: Ctx): Promise<{ setup: Setup; exists: boolean }> {
+  const cfg = await readConfigFile(ctx.root);
+  const setup = await readLayout(ctx.root);
+  if (setup.format === 'config-v1')
+    note(ctx, 'your agentenv setup moves to folders at its next change (or run: agentenv migrate)');
+  return { setup, exists: cfg.kind !== 'none' || Object.keys(setup.profiles).length > 0 };
 }
 
 /**
- * Regenerates shims and hook files after a config change. Each shim keeps the binary it already
- * runs (see RehashOptions.refresh); a line says so whenever that binary changes.
+ * Regenerates shims and hook files after a change. Each shim keeps the binary it already runs (see
+ * RehashOptions.refresh); a line says so whenever that binary changes.
  */
-export async function regenerate(ctx: Ctx, config: Config, opts: { refresh?: boolean } = {}): Promise<RehashResult> {
-  const r = await rehash({ root: ctx.root, env: ctx.env, config, cwd: ctx.physicalCwd, ...opts });
+export async function regenerate(ctx: Ctx, setup: Setup, opts: { refresh?: boolean } = {}): Promise<RehashResult> {
+  const r = await rehash({ root: ctx.root, env: ctx.env, setup, cwd: ctx.physicalCwd, ...opts });
   printWarnings(ctx, r.warnings);
   if (!opts.refresh) {
     for (const s of r.shims) {
@@ -114,20 +180,21 @@ export async function regenerate(ctx: Ctx, config: Config, opts: { refresh?: boo
   return r;
 }
 
-/** Saves the config and regenerates shims and hook files, as every config change does. */
-export async function commit(ctx: Ctx, config: Config): Promise<void> {
-  await saveConfig(ctx.root, config);
-  await regenerate(ctx, config);
+/** Makes a change under the lock (an old setup moves to folders first), then regenerates shims and hook files. */
+export async function commit<T>(ctx: Ctx, fn: (setup: Setup) => Promise<T>): Promise<{ value: T; setup: Setup }> {
+  const done = await change({ root: ctx.root, env: ctx.env }, fn, { rehash: false });
+  await regenerate(ctx, done.setup);
+  return done;
 }
 
-/** Warns when the shims or hook files no longer match config.json (it was edited by hand). */
-export async function staleNote(ctx: Ctx, config: Config, exists: boolean): Promise<void> {
+/** Warns when the shims or hook files no longer match the setup (a file was edited by hand). */
+export async function staleNote(ctx: Ctx, setup: Setup, exists: boolean): Promise<void> {
   if (!exists) return;
-  const stale = await staleFiles(ctx.root, config, ctx.env);
+  const stale = await staleFiles(ctx.root, setup, ctx.env);
   if (stale.length)
     warn(
       ctx,
-      'the shims and hook files are out of date with config.json (was it edited by hand?); run: agentenv rehash',
+      'the shims and hook files are out of date with your setup (was it edited by hand?); run: agentenv rehash',
     );
 }
 

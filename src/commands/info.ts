@@ -1,17 +1,23 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { profileNames, realRoot } from '../config.js';
-import { EXIT } from '../errors.js';
-import { doctor, type Area, type Check } from '../doctor.js';
-import { envFor, planEnv } from '../env.js';
-import { errorMessage } from '../fsutil.js';
-import { keychainNames } from '../keychain.js';
-import { SYSTEM } from '../paths.js';
-import { describeSource, resolveProfile } from '../resolve.js';
-import { describeSignIn, neutralDir, toolSignIn, type SignInStatus } from '../status.js';
-import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.js';
-import { load, note, parse, staleNote, table, usage, type Ctx } from './context.js';
-import { toolBinary } from './run.js';
+import { EXIT } from '../errors.ts';
+import { doctor, type Area, type Check } from '../doctor.ts';
+import { envFor, planEnv } from '../env.ts';
+import { errorMessage } from '../fsutil.ts';
+import { keychainNames } from '../keychain.ts';
+import { SYSTEM } from '../paths.ts';
+import { systemFolders } from '../profiles.ts';
+import { shimsDir } from '../rehash.ts';
+import { describeSource, resolveProfile } from '../resolve.ts';
+import { listProfiles, toolFolder } from '../setup.ts';
+import { entryFor } from '../setup-model.ts';
+import { profilePath, realRoot } from '../store.ts';
+import { describeSignIn, neutralDir, toolSignIn, type SignInStatus } from '../status.ts';
+import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
+import { load, note, parse, staleNote, table, usage, type Ctx } from './context.ts';
+import { assertKnown } from './profiles.ts';
+import { toolBinary } from './run.ts';
 
 /** `agentenv which [tool]`: like `rbenv which`, the path of the binary that `claude` (or codex) runs. */
 export async function cmdWhich(ctx: Ctx, args: string[]): Promise<number> {
@@ -27,6 +33,7 @@ export async function cmdWhich(ctx: Ctx, args: string[]): Promise<number> {
     throw usage(`unknown tool "${only}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
   const ids: ToolId[] = only ? [only] : [...TOOL_IDS];
   let status = 0;
+  const { setup } = await load(ctx);
   for (const id of ids) {
     const real = await toolBinary(ctx, id);
     if (real) ctx.out(ids.length > 1 ? `${TOOLS[id].bin} ${real}` : real);
@@ -34,8 +41,81 @@ export async function cmdWhich(ctx: Ctx, args: string[]): Promise<number> {
       ctx.err(`agentenv: ${TOOLS[id].bin} is not installed (not found on PATH outside the shims)`);
       status = EXIT.notFound;
     }
+    const have = listProfiles(setup)
+      .filter((e) => entryFor(setup, e.name)?.tools[id])
+      .map((e) => e.name);
+    if (!real && have.length) ctx.err(`agentenv: profiles with a ${TOOLS[id].bin} folder: ${have.join(', ')}`);
   }
   return status;
+}
+
+/** `agentenv whence [--path] <tool>`: the profiles that have a folder for the tool (with --path: those folders). */
+export async function cmdWhence(ctx: Ctx, args: string[]): Promise<number> {
+  const { values, positionals } = parse(ctx, args, { path: { type: 'boolean' } }, 1);
+  const id = positionals[0];
+  if (id === undefined || !isToolId(id)) throw usage(`give the tool (known: ${TOOL_IDS.join(', ')})`, ctx.command);
+  const { setup } = await load(ctx);
+  let any = false;
+  for (const e of listProfiles(setup)) {
+    const tf = toolFolder(setup, e.name, id);
+    if (!tf) continue;
+    any = true;
+    ctx.out(values.path ? tf.dir : e.name);
+  }
+  return any ? 0 : 1;
+}
+
+/** `agentenv prefix [<name>] [--tool T]`: a profile's folder, or the exact folder a tool gets in it. */
+export async function cmdPrefix(ctx: Ctx, args: string[]): Promise<number> {
+  const { values, positionals } = parse(ctx, args, { tool: { type: 'string' } }, 1);
+  const tool = values.tool;
+  if (tool !== undefined && !isToolId(tool))
+    throw usage(`unknown tool "${tool}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
+  const { setup } = await load(ctx);
+  const name =
+    positionals[0] ??
+    (await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, ...(tool ? { tool } : {}) })).profile;
+  if (name === SYSTEM) {
+    const sys = systemFolders(ctx.env);
+    if (tool) ctx.out(sys[tool]);
+    else for (const id of TOOL_IDS) ctx.out(sys[id]);
+    note(ctx, 'system is your normal setup: the tools use their own folders');
+    return 0;
+  }
+  assertKnown(setup, name);
+  if (!tool) {
+    ctx.out(profilePath(ctx.root, name));
+    return 0;
+  }
+  const tf = toolFolder(setup, name, tool);
+  if (!tf) {
+    ctx.err(`agentenv: profile "${name}" has no ${TOOLS[tool].bin} folder`);
+    return EXIT.toolNotInProfile;
+  }
+  if (tf.broken) {
+    ctx.err(`agentenv: profile "${name}"'s ${TOOLS[tool].bin} folder can't be used: ${tf.broken}`);
+    return EXIT.missingFolder;
+  }
+  ctx.out(tf.dir);
+  return 0;
+}
+
+/** `agentenv root`: agentenv's own folder. */
+export function cmdRoot(ctx: Ctx, args: string[]): Promise<number> {
+  parse(ctx, args, {});
+  ctx.out(ctx.root);
+  return Promise.resolve(0);
+}
+
+/** `agentenv shims [--short]`: the shims. */
+export async function cmdShims(ctx: Ctx, args: string[]): Promise<number> {
+  const { values } = parse(ctx, args, { short: { type: 'boolean' } });
+  const dir = shimsDir(ctx.root);
+  for (const f of (await fs.readdir(dir).catch(() => [] as string[])).sort()) {
+    if (f.startsWith('.')) continue;
+    ctx.out(values.short ? f : path.join(dir, f));
+  }
+  return 0;
 }
 
 /** `agentenv explain [tool]`: binary, profile and why, variables set and removed, Keychain names. */
@@ -45,14 +125,14 @@ export async function cmdExplain(ctx: Ctx, args: string[]): Promise<number> {
   if (only !== undefined && !isToolId(only))
     throw usage(`unknown tool "${only}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
   const ids: ToolId[] = only ? [only] : [...TOOL_IDS];
-  const { config, exists } = await load(ctx);
+  const { setup, exists } = await load(ctx);
   const rr = await realRoot(ctx.root);
-  await staleNote(ctx, config, exists);
+  await staleNote(ctx, setup, exists);
   let status = 0;
   for (const id of ids) {
     const t = TOOLS[id];
     const real = await toolBinary(ctx, id);
-    const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, config, tool: id });
+    const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, tool: id });
     const rows: string[][] = [];
     rows.push(['  binary', real ?? 'not installed (not found on PATH outside the shims)']);
     rows.push(['  profile', `${res.profile} (${describeSource(res.source)})`]);
@@ -67,7 +147,11 @@ export async function cmdExplain(ctx: Ctx, args: string[]): Promise<number> {
       if (t.keychain) rows.push(['  keychain', `${kc.services.join(', ')} (account ${kc.account})`]);
     } else if (res.known) {
       try {
-        const plan = planEnv(config, res.profile, id, ctx.env, { root: rr });
+        const plan = planEnv(setup, res.profile, id, ctx.env, { root: rr });
+        const tf = res.profile === SYSTEM ? undefined : toolFolder(setup, res.profile, id);
+        if (tf?.kind === 'link') rows.push(['  linked', tf.dir]);
+        for (const p of res.passedOver ?? [])
+          rows.push(['  passed', `"${p.profile}" (${describeSource(p.source)}) has no ${t.bin} folder`]);
         const set = Object.entries(plan.set);
         set.forEach(([k, v], i) => rows.push([i === 0 ? '  sets' : '', `${k}=${v}`]));
         const present = plan.unset.filter((n) => ctx.env[n] !== undefined);
@@ -102,7 +186,7 @@ export async function cmdExplain(ctx: Ctx, args: string[]): Promise<number> {
 
 export async function cmdStatus(ctx: Ctx, args: string[]): Promise<number> {
   const { values } = parse(ctx, args, { system: { type: 'boolean' }, json: { type: 'boolean' } });
-  const { config } = await load(ctx);
+  const { setup } = await load(ctx);
   if (values.system)
     note(
       ctx,
@@ -114,10 +198,10 @@ export async function cmdStatus(ctx: Ctx, args: string[]): Promise<number> {
     if (r) reals[id] = r;
   }
   const jobs: Array<{ profile: string; tool: ToolId; run: () => Promise<SignInStatus | string> }> = [];
-  const names = profileNames(config);
+  const names = listProfiles(setup, { skipAliases: true }).map((e) => e.name);
   if (values.system) names.push(SYSTEM);
   for (const name of names) {
-    const ids = name === SYSTEM ? [...TOOL_IDS] : TOOL_IDS.filter((id) => config.profiles[name]?.tools[id]);
+    const ids = name === SYSTEM ? [...TOOL_IDS] : TOOL_IDS.filter((id) => setup.profiles[name]?.tools[id]);
     for (const id of ids) {
       jobs.push({
         profile: name,
@@ -126,7 +210,7 @@ export async function cmdStatus(ctx: Ctx, args: string[]): Promise<number> {
           const real = reals[id];
           if (!real) return 'not installed';
           try {
-            const plan = await envFor(name, id, { base: ctx.env, root: ctx.root, config, createMissing: false });
+            const plan = await envFor(name, id, { base: ctx.env, root: ctx.root, setup });
             return await toolSignIn(TOOLS[id], real, plan.env, await neutralDir(ctx.root));
           } catch (e) {
             return errorMessage(e);
@@ -198,7 +282,7 @@ export async function cmdDoctor(ctx: Ctx, args: string[]): Promise<number> {
   const counts = (l: Check['level']) => report.checks.filter((c) => c.level === l).length;
   ctx.out('');
   ctx.out(
-    `${plural(counts('problem'), 'problem')}, ${plural(counts('warn'), 'warning')}. Credential values are never shown. Config: ${path.join(ctx.root, 'config.json')}`,
+    `${plural(counts('problem'), 'problem')}, ${plural(counts('warn'), 'warning')}. Credential values are never shown. Setup: ${ctx.root}`,
   );
   return report.exitCode;
 }

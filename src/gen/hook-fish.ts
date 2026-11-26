@@ -1,10 +1,10 @@
 import path from 'node:path';
 
-import { PIN_MAX_LINES } from '../pin.js';
-import type { FolderKey } from '../folders.js';
-import type { ShellModel } from './model.js';
-import { fishq, walkKey } from './quote.js';
-import { hasLabelCheck, SHIM_MARKER } from './shim.js';
+import { PIN_MAX_LINES } from '../pin.ts';
+import type { FolderKey } from '../folders.ts';
+import type { ShellModel } from './model.ts';
+import { fishq, walkKey } from './quote.ts';
+import { hasLabelCheck, headerLines } from './shim.ts';
 
 /** A fish condition: folder "$d" (lower-cased in "$dl") is `fk`. */
 function fishFolderTest(fk: FolderKey): string {
@@ -22,18 +22,25 @@ export function generateFishHook(m: ShellModel): string {
   const file = path.join(m.shellDir, 'agentenv.fish');
   const S = fishq(m.shimsDir);
   const L: string[] = [];
-  L.push(`${SHIM_MARKER} from ${m.configFile}. Do not edit.`);
-  L.push('# agentenv hook for fish (experimental). Add this line at the end of ~/.config/fish/config.fish:');
+  L.push(...headerLines(m));
+  L.push(
+    '# agentenv hook for fish (experimental). "agentenv init" loads it from config.fish; or add this line yourself:',
+  );
   L.push(`#   source ${fishq(file)}`);
-  L.push('# To undo, remove that line.');
+  L.push('# To undo: agentenv init --remove (or remove that line).');
   L.push('');
-  L.push('# Put the shims first on PATH (moving them to the front if they are already there).');
-  L.push(`set -l _agentenv_i (contains -i -- ${S} $PATH)`);
-  L.push('while test -n "$_agentenv_i"');
-  L.push('    set -e PATH[$_agentenv_i]');
-  L.push(`    set _agentenv_i (contains -i -- ${S} $PATH)`);
-  L.push('end');
-  L.push(`set -gx PATH ${S} $PATH`);
+  const B = fishq(m.binDir);
+  L.push(
+    '# Put the shims and the agentenv command first on PATH (moving them to the front if they are already there).',
+  );
+  for (const D of [S, B]) {
+    L.push(`set -l _agentenv_i (contains -i -- ${D} $PATH)`);
+    L.push('while test -n "$_agentenv_i"');
+    L.push('    set -e PATH[$_agentenv_i]');
+    L.push(`    set _agentenv_i (contains -i -- ${D} $PATH)`);
+    L.push('end');
+  }
+  L.push(`set -gx PATH ${S} ${B} $PATH`);
   L.push('');
   L.push('if status is-interactive');
   L.push('');
@@ -120,7 +127,7 @@ export function generateFishHook(m: ShellModel): string {
   L.push('        set q 1');
   L.push('    end');
   L.push(`    set -g _agentenv_p ${fishq(m.fallback)}`);
-  L.push(`    set -g _agentenv_s ${m.fallbackSource === 'global' ? "'agentenv global'" : 'default'}`);
+  L.push(`    set -g _agentenv_s ${m.fallbackSource === 'global' ? fishq(m.globalFile) : 'default'}`);
   L.push('end');
   L.push('');
 
@@ -167,7 +174,7 @@ export function generateFishHook(m: ShellModel): string {
   L.push('    set -l p "$_agentenv_p"');
   L.push('    if not _agentenv_vals "$p"');
   L.push(
-    '        printf \'agentenv: unknown profile "%s" here (see: agentenv list); no profile folder is exported in this shell\\n\' "$p" >&2',
+    '        printf \'agentenv: unknown profile "%s" here (see: agentenv profiles); no profile folder is exported in this shell\\n\' "$p" >&2',
   );
   for (const mv of m.managed) {
     L.push(`        if not ${handSet(mv.name)}`);
@@ -251,15 +258,29 @@ export function generateFishHook(m: ShellModel): string {
   L.push("                printf '%s\\n' 'agentenv: no shell profile set (use: agentenv shell <name>)' >&2");
   L.push('                return 1');
   L.push("            case '--unset'");
+  L.push('                set -gx AGENTENV_PROFILE_OLD "$AGENTENV_PROFILE"');
   L.push('                set -e AGENTENV_PROFILE');
+  L.push("            case '-'");
+  L.push('                if not set -q AGENTENV_PROFILE_OLD');
+  L.push("                    printf '%s\\n' 'agentenv: no previous shell profile to go back to' >&2");
+  L.push('                    return 1');
+  L.push('                end');
+  L.push('                set -l t "$AGENTENV_PROFILE"');
+  L.push('                if test -n "$AGENTENV_PROFILE_OLD"');
+  L.push('                    set -gx AGENTENV_PROFILE "$AGENTENV_PROFILE_OLD"');
+  L.push('                else');
+  L.push('                    set -e AGENTENV_PROFILE');
+  L.push('                end');
+  L.push('                set -gx AGENTENV_PROFILE_OLD "$t"');
   L.push("            case '-*'");
   L.push('                command agentenv $argv');
   L.push('                return $status');
   L.push("            case '*'");
   L.push('                if not _agentenv_vals "$argv[2]"');
-  L.push('                    printf \'agentenv: unknown profile "%s" (see: agentenv list)\\n\' "$argv[2]" >&2');
+  L.push('                    printf \'agentenv: unknown profile "%s" (see: agentenv profiles)\\n\' "$argv[2]" >&2');
   L.push('                    return 64');
   L.push('                end');
+  L.push('                set -gx AGENTENV_PROFILE_OLD "$AGENTENV_PROFILE"');
   L.push('                set -gx AGENTENV_PROFILE "$argv[2]"');
   L.push('        end');
   L.push('        _agentenv_hook');
@@ -274,11 +295,17 @@ export function generateFishHook(m: ShellModel): string {
   L.push('    command agentenv $argv');
   L.push('    set -l s $status');
   L.push('    switch "$argv[1]"');
-  L.push('        case init add adopt remove rename global local trust label rehash');
+  L.push('        case init add adopt link migrate remove rename global local trust label rehash');
   L.push(`            test -f ${fishq(file)}; and source ${fishq(file)}`);
   L.push('    end');
   L.push('    return $s');
   L.push('end');
+  L.push('');
+  L.push('# Completion through "agentenv commands" and "agentenv completions" (runs only when you press Tab).');
+  L.push("complete -c agentenv -f -n '__fish_use_subcommand' -a '(command agentenv commands 2>/dev/null)'");
+  L.push(
+    "complete -c agentenv -f -n 'not __fish_use_subcommand' -a '(command agentenv completions (commandline -opc)[2] 2>/dev/null)'",
+  );
   L.push('');
   L.push('_agentenv_hook');
   L.push('end');

@@ -1,28 +1,17 @@
-import fs from 'node:fs/promises';
-import path from 'node:path';
-
-import { findOnPath } from '../bin.js';
-import { own, profileNames, profileOf, realRoot } from '../config.js';
-import { envFor } from '../env.js';
-import { AgentenvError, EXIT } from '../errors.js';
-import { sameFolderKeys } from '../folders.js';
-import { readTextOrUndefined, realpathOrSelf, writeFileAtomic } from '../fsutil.js';
-import { keychainDeleteCommands } from '../keychain.js';
-import { isInside, SYSTEM } from '../paths.js';
-import { PIN_FILE, readPin } from '../pin.js';
-import {
-  adoptProfile,
-  copyClaudeSetup,
-  createProfile,
-  removeProfile,
-  renameProfile,
-  systemFolders,
-} from '../profiles.js';
-import { shimsDir } from '../rehash.js';
-import { resolveProfile } from '../resolve.js';
-import { describeSignIn, neutralDir, toolSignIn } from '../status.js';
-import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.js';
-import { commit, load, note, parse, printWarnings, regenerate, shq, table, usage, warn, type Ctx } from './context.js';
+import { findOnPath } from '../bin.ts';
+import { envFor } from '../env.ts';
+import { AgentenvError, EXIT } from '../errors.ts';
+import { keychainDeleteCommands } from '../keychain.ts';
+import { SYSTEM } from '../paths.ts';
+import { copyClaudeSetup, createProfile, linkProfile, systemFolders } from '../profiles.ts';
+import { shimsDir } from '../rehash.ts';
+import { describeSource, resolveProfile } from '../resolve.ts';
+import { listProfiles, removeProfile, renameProfile } from '../setup.ts';
+import type { Setup } from '../setup-model.ts';
+import { describeSignIn, neutralDir, toolSignIn } from '../status.ts';
+import { realRoot } from '../store.ts';
+import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
+import { load, note, parse, printWarnings, regenerate, shq, table, usage, warn, type Ctx } from './context.ts';
 
 function parseTools(ctx: Ctx, value: string | undefined): ToolId[] | undefined {
   if (value === undefined) return undefined;
@@ -46,7 +35,7 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
   const name = positionals[0];
   if (!name) throw usage('give the new profile a name', ctx.command);
   const tools = parseTools(ctx, values.tools);
-  const before = profileOf((await load(ctx)).config, name);
+  const before = Object.hasOwn((await load(ctx)).setup.profiles, name);
   const change = await createProfile(name, {
     root: ctx.root,
     env: ctx.env,
@@ -54,13 +43,14 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
     ...(tools ? { tools } : {}),
   });
   printWarnings(ctx, change.warnings);
+  const p = change.setup.profiles[name];
 
   const copyFrom = values['copy-from'];
   if (copyFrom !== undefined) {
-    const claude = change.profile.tools.claude;
+    const claude = p?.tools.claude;
     let from: string | undefined;
     if (copyFrom === SYSTEM) from = systemFolders(ctx.env).claude;
-    else from = profileOf(change.config, copyFrom)?.tools.claude?.dir;
+    else from = change.setup.profiles[copyFrom]?.tools.claude?.dir;
     if (!from)
       throw usage(`--copy-from: "${copyFrom}" has no Claude folder (use "system" or a profile name)`, ctx.command);
     if (!claude || !change.created.includes(claude.dir)) {
@@ -72,15 +62,17 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
     }
   }
 
-  await regenerate(ctx, change.config);
-  const p = change.profile;
-  ctx.out(`${before ? 'Updated' : 'Created'} profile "${name}"${p.label ? ` (label: ${p.label})` : ''}:`);
+  await regenerate(ctx, change.setup);
+  ctx.out(`${before ? 'Updated' : 'Created'} profile "${name}"${p?.label ? ` (label: ${p.label})` : ''}:`);
   for (const line of table(
-    TOOL_IDS.filter((id) => p.tools[id]).map((id) => [
-      `  ${TOOLS[id].bin}`,
-      p.tools[id]?.dir ?? '',
-      change.created.includes(p.tools[id]?.dir ?? '') ? '(new)' : '',
-    ]),
+    TOOL_IDS.filter((id) => p?.tools[id]).map((id) => {
+      const tf = p?.tools[id];
+      return [
+        `  ${TOOLS[id].bin}`,
+        tf?.dir ?? '',
+        change.created.includes(tf?.dir ?? '') ? '(new)' : tf?.kind === 'link' ? '(linked)' : '',
+      ];
+    }),
   ))
     ctx.out(line);
   if (!before) {
@@ -90,7 +82,7 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
   return 0;
 }
 
-export async function cmdAdopt(ctx: Ctx, args: string[]): Promise<number> {
+export async function cmdLink(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(
     ctx,
     args,
@@ -107,15 +99,15 @@ export async function cmdAdopt(ctx: Ctx, args: string[]): Promise<number> {
   const dirs: Partial<Record<ToolId, string>> = {};
   if (values.claude !== undefined) dirs.claude = values.claude;
   if (values.codex !== undefined) dirs.codex = values.codex;
-  const change = await adoptProfile(name, dirs, {
+  const change = await linkProfile(name, dirs, {
     root: ctx.root,
     env: ctx.env,
     ...(values.label !== undefined ? { label: values.label } : {}),
   });
   printWarnings(ctx, change.warnings);
-  await regenerate(ctx, change.config);
+  await regenerate(ctx, change.setup);
   ctx.out(
-    `Adopted profile "${name}". Its folders are registered in place: agentenv moved, copied and wrote nothing in them.`,
+    `Linked into profile "${name}". The folders stay where they are: agentenv moved, copied and wrote nothing in them.`,
   );
   for (const id of Object.keys(dirs) as ToolId[]) ctx.out(`  ${TOOLS[id].bin}  ${dirs[id]}`);
   if (values.check) {
@@ -130,12 +122,7 @@ export async function cmdAdopt(ctx: Ctx, args: string[]): Promise<number> {
         ctx.out(`  ${TOOLS[id].bin}: not installed`);
         continue;
       }
-      const plan = await envFor(name, id, {
-        base: ctx.env,
-        root: ctx.root,
-        config: change.config,
-        createMissing: false,
-      });
+      const plan = await envFor(name, id, { base: ctx.env, root: ctx.root, setup: change.setup });
       ctx.out(
         `  ${TOOLS[id].bin}: ${describeSignIn(await toolSignIn(TOOLS[id], real, plan.env, await neutralDir(ctx.root)))}`,
       );
@@ -148,45 +135,31 @@ export async function cmdRemove(ctx: Ctx, args: string[]): Promise<number> {
   const { positionals } = parse(ctx, args, {}, 1);
   const name = positionals[0];
   if (!name) throw usage('give the profile to remove', ctx.command);
-  const { config } = await load(ctx);
-  const rr = await realRoot(ctx.root);
-  const res = removeProfile(config, name);
-  await commit(ctx, res.config);
-  ctx.out(`Removed profile "${name}" from ${path.join(ctx.root, 'config.json')}. Nothing was deleted.`);
-  if (res.wasGlobal) ctx.out('It was the global default; the default is now "system" (your normal setup).');
-  if (res.rulesRemoved.length) ctx.out(`Folder rules removed: ${res.rulesRemoved.join(', ')}`);
-  if (res.trustRemoved.length) {
-    ctx.out(`Trust removed for: ${res.trustRemoved.map((d) => path.join(d, PIN_FILE)).join(', ')}`);
-    ctx.out('Those .agentenv files still name it and are now ignored (with a warning) until you change them.');
+  const res = await removeProfile(name, { root: ctx.root, env: ctx.env });
+  await regenerate(ctx, res.setup);
+  ctx.out(`Removed profile "${name}". Nothing of yours was deleted.`);
+  if (res.wasGlobal) ctx.out('It was the global profile; the global profile is now "system" (your normal setup).');
+  if (res.removedRules.length) ctx.out(`Folder rules removed: ${res.removedRules.join(', ')}`);
+  if (res.removedApprovals.length) {
+    ctx.out(`Approvals removed for: ${res.removedApprovals.join(', ')}`);
+    ctx.out('The .agentenv files there still name it and are now ignored (with a warning) until you change them.');
   }
-  const tools = TOOL_IDS.filter((id) => res.profile.tools[id]);
-  if (!tools.length) return 0;
-
-  // Folders still used by another profile, and adopted folders (yours), get no delete command.
-  const inUse = new Set<string>();
-  for (const p of Object.values(res.config.profiles))
-    for (const id of TOOL_IDS) {
-      const d = p.tools[id]?.dir;
-      if (d) inUse.add(await realpathOrSelf(d));
-    }
-  const deletable: Array<[ToolId, string]> = [];
-  const kept: string[] = [];
-  for (const id of tools) {
-    const dir = res.profile.tools[id]?.dir ?? '';
-    const created = isInside(dir, path.join(rr, 'profiles'));
-    if (!created) kept.push(`  ${TOOLS[id].bin}  ${dir}  (adopted: agentenv didn't create this folder; it is yours)`);
-    else if (inUse.has(await realpathOrSelf(dir))) kept.push(`  ${TOOLS[id].bin}  ${dir}  (another profile uses it)`);
-    else deletable.push([id, dir]);
+  const linked = TOOL_IDS.filter((id) => res.removed.tools[id]?.kind === 'link').map(
+    (id) => res.removed.tools[id]?.dir,
+  );
+  if (linked.length) {
+    ctx.out('Links taken out (the folders they point at are yours and stay as they are):');
+    for (const d of linked) ctx.out(`  ${d}`);
   }
-  ctx.out('');
-  if (kept.length) {
-    ctx.out('Left as they are, and nothing to delete:');
-    for (const k of kept) ctx.out(k);
-  }
+  const inUse = new Set(
+    Object.values(res.setup.profiles).flatMap((e) => TOOL_IDS.map((id) => e.tools[id]?.dir).filter(Boolean)),
+  );
+  const deletable = res.kept.filter((d) => !inUse.has(d));
   if (deletable.length) {
-    ctx.out('Folders agentenv created for it are still on disk (with their logins). To delete them yourself:');
-    for (const [, dir] of deletable) ctx.out(`  rm -rf ${shq(dir)}`);
-    const claude = deletable.find(([id]) => id === 'claude')?.[1];
+    ctx.out('');
+    ctx.out("Its own folders stay on disk (with their sign-ins), held in agentenv's folder. To delete them yourself:");
+    for (const dir of deletable) ctx.out(`  rm -rf ${shq(dir)}`);
+    const claude = deletable.find((d) => d.endsWith(`/${TOOLS.claude.folder}`));
     if (claude && process.platform === 'darwin') {
       ctx.out("Claude Code never deletes its Keychain entries. To delete this profile's yourself:");
       for (const c of keychainDeleteCommands(claude, ctx.env.USER)) ctx.out(`  ${c}`);
@@ -196,82 +169,99 @@ export async function cmdRemove(ctx: Ctx, args: string[]): Promise<number> {
 }
 
 /**
- * Renames a profile. Folders stay where they are. Every trusted `.agentenv` that names the old
- * profile and holds nothing else (the files `agentenv local` writes) is rewritten with the new
- * name; other ones are listed with the command to fix them.
+ * Renames a profile. Folders never move: the new name links to them and the old name keeps working (unless
+ * --no-alias). Every approved `.agentenv` that names the old profile and holds nothing else (the files
+ * `agentenv local` writes) is rewritten with the new name; other ones are listed with the command to fix them.
  */
 export async function cmdRename(ctx: Ctx, args: string[]): Promise<number> {
-  const { positionals } = parse(ctx, args, {}, 2);
+  const { values, positionals } = parse(ctx, args, { 'no-alias': { type: 'boolean' } }, 2);
   const [from, to] = positionals;
   if (!from || !to) throw usage('give the old and the new name', ctx.command);
-  const { config } = await load(ctx);
-  const res = renameProfile(config, from, to, { realRoot: await realRoot(ctx.root) });
-  const rewritten = new Map<string, string>();
-  const left: string[] = [];
-  for (const d of res.pinFolders) {
-    const pin = await readPin(d);
-    if (pin.kind !== 'ok' || pin.name !== from) continue; // the trust entry is stale anyway
-    const real = await realpathOrSelf(pin.file);
-    if (!rewritten.has(real)) {
-      const text = await readTextOrUndefined(pin.file);
-      if (text === undefined || text.trim() !== from) {
-        left.push(d);
-        continue;
-      }
-      const st = await fs.stat(pin.file);
-      await writeFileAtomic(pin.file, `${to}\n`, st.mode & 0o777);
-      rewritten.set(real, pin.file);
-    }
-    for (const k of await sameFolderKeys(res.config.trusted, [d]))
-      if (own(res.config.trusted, k) === from) res.config.trusted[k] = to;
-  }
-  await commit(ctx, res.config);
+  const res = await renameProfile(from, to, {
+    root: ctx.root,
+    env: ctx.env,
+    ...(values['no-alias'] ? { alias: false } : {}),
+  });
+  await regenerate(ctx, res.setup);
   ctx.out(`Renamed profile "${from}" to "${to}". Its folders stay where they are.`);
-  for (const f of rewritten.values()) ctx.out(`  updated ${f}`);
-  if (left.length) {
+  if (!values['no-alias']) ctx.out(`"${from}" keeps working as another name for "${to}".`);
+  for (const f of res.rewritten) ctx.out(`  updated ${f}`);
+  if (res.left.length) {
     ctx.out(`These .agentenv files have more than the name in them, so they still say "${from}". Update each one:`);
-    for (const d of left) ctx.out(`  cd ${shq(d)} && agentenv local ${to}`);
+    for (const d of res.left) ctx.out(`  cd ${shq(d)} && agentenv local ${to}`);
   }
   return 0;
 }
 
-export async function cmdList(ctx: Ctx, args: string[]): Promise<number> {
-  const { values } = parse(ctx, args, { json: { type: 'boolean' } });
-  const { config } = await load(ctx);
-  const current = (await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, config })).profile;
-  const rr = await realRoot(ctx.root);
-  if (values.json) {
-    ctx.out(JSON.stringify({ current, global: config.global ?? SYSTEM, profiles: config.profiles }, null, 2));
+export function profilesJson(setup: Setup): unknown[] {
+  return listProfiles(setup).map((e) => ({
+    name: e.name,
+    ...(e.aliasOf !== undefined && { aliasOf: e.aliasOf }),
+    ...(e.label !== undefined && { label: e.label }),
+    tools: e.tools,
+    ...(e.console && { console: e.console }),
+    keepEnv: e.keepEnv,
+  }));
+}
+
+export async function cmdProfiles(ctx: Ctx, args: string[]): Promise<number> {
+  const { values } = parse(ctx, args, {
+    json: { type: 'boolean' },
+    bare: { type: 'boolean' },
+    'skip-aliases': { type: 'boolean' },
+  });
+  const { setup } = await load(ctx);
+  const skipAliases = values['skip-aliases'] === true;
+  const list = listProfiles(setup, { skipAliases });
+  if (values.bare) {
+    for (const e of list) ctx.out(e.name);
     return 0;
   }
+  const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup });
+  if (values.json) {
+    ctx.out(
+      JSON.stringify({ current: res.profile, global: setup.global ?? SYSTEM, profiles: profilesJson(setup) }, null, 2),
+    );
+    return 0;
+  }
+  const origin = ` (${describeSource(res.source)})`;
   const rows: string[][] = [];
-  for (const name of profileNames(config)) {
-    const p = config.profiles[name];
-    if (!p) continue;
-    const tools = TOOL_IDS.filter((id) => p.tools[id]);
-    const mark = name === current ? '*' : ' ';
-    if (!tools.length) rows.push([mark, name, p.label ? `(${p.label})` : '', '-', 'no tools']);
+  rows.push([
+    res.profile === SYSTEM ? '*' : ' ',
+    SYSTEM,
+    '',
+    '',
+    `your normal setup${res.profile === SYSTEM ? origin : ''}`,
+  ]);
+  for (const e of list) {
+    const mark = e.name === res.profile ? '*' : ' ';
+    const here = e.name === res.profile ? origin : '';
+    if (e.aliasOf !== undefined) {
+      rows.push([mark, `${e.name} -> ${e.aliasOf}`, '', '', `another name for "${e.aliasOf}"${here}`]);
+      continue;
+    }
+    const tools = TOOL_IDS.filter((id) => e.tools[id]);
+    if (!tools.length) rows.push([mark, e.name, e.label ? `(${e.label})` : '', '-', `no tools${here}`]);
     tools.forEach((id, i) => {
-      const dir = p.tools[id]?.dir ?? '';
-      const adopted = isInside(dir, path.join(rr, 'profiles')) ? '' : 'adopted';
+      const tf = e.tools[id];
+      const kind = tf?.broken ? `broken: ${tf.broken}` : tf?.kind === 'link' ? 'linked' : '';
+      const last = [tf?.dir ?? '', kind].filter(Boolean).join('  ') + (i === 0 ? here : '');
       rows.push(
         i === 0
-          ? [mark, name, p.label ? `(${p.label})` : '', TOOLS[id].bin, dir, adopted]
-          : ['', '', '', TOOLS[id].bin, dir, adopted],
+          ? [mark, e.name, e.label ? `(${e.label})` : '', TOOLS[id].bin, last]
+          : ['', '', '', TOOLS[id].bin, last],
       );
     });
   }
-  rows.push([current === SYSTEM ? '*' : ' ', SYSTEM, '', '', 'your normal setup']);
   for (const line of table(rows)) ctx.out(line);
-  if (config.global) ctx.out(`(global default: ${config.global})`);
   return 0;
 }
 
-export function assertKnown(names: string[], name: string): void {
-  if (name !== SYSTEM && !names.includes(name)) {
+export function assertKnown(setup: Setup, name: string): void {
+  if (name !== SYSTEM && !Object.hasOwn(setup.profiles, name)) {
     throw new AgentenvError('unknown-profile', `unknown profile "${name}"`, {
       exitCode: EXIT.unknownProfile,
-      hint: 'see: agentenv list',
+      hint: 'see: agentenv profiles',
     });
   }
 }

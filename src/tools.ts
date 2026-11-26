@@ -165,7 +165,7 @@ export const TOOLS: Readonly<Record<ToolId, ToolDef>> = deepFreeze({ claude, cod
 
 export const TOOL_IDS: readonly ToolId[] = Object.freeze(['claude', 'codex'] as ToolId[]);
 
-/** Credential variables per tool. Handoff imports this instead of keeping its own strip list. */
+/** Credential variables per tool, for apps that run the tools themselves and keep the same strip list. */
 export const CREDENTIAL_ENV: Readonly<Record<ToolId, readonly string[]>> = Object.freeze({
   claude: TOOLS.claude.credentialEnv,
   codex: TOOLS.codex.credentialEnv,

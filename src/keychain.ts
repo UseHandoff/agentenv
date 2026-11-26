@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 
-import { shellQuote as shq } from './text.js';
+import { shellQuote as shq } from './text.ts';
 
 /**
  * Claude Code's macOS Keychain entry names for a config folder, computed from the folder string

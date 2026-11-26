@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { diffFingerprints, fingerprint, POSIX, sandbox, which, type Sandbox } from './helpers/sandbox.js';
+import { diffFingerprints, fingerprint, POSIX, sandbox, which, type Sandbox } from './helpers/sandbox.ts';
 
 /**
  * Opt-in (AGENTENV_REAL_TOOLS=1): the no-footprint check with your real `claude` and `codex`, in

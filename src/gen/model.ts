@@ -1,10 +1,11 @@
 import path from 'node:path';
 
-import type { Config } from '../config.js';
-import { optionalValues, ownedPrefixes, planEnv } from '../env.js';
-import { normFolder, type FolderKey } from '../folders.js';
-import { isInside, SYSTEM } from '../paths.js';
-import { TOOL_IDS, TOOLS, type ToolId } from '../tools.js';
+import { consoleValues, CONSOLE_VAR, ownedPrefixes, planEnv } from '../env.ts';
+import { normFolder, type FolderKey } from '../folders.ts';
+import { isInside, SYSTEM } from '../paths.ts';
+import { entryFor, type Setup } from '../setup-model.ts';
+import { TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
+import { VERSION } from '../version.ts';
 
 export interface ShellProfile {
   name: string;
@@ -15,15 +16,24 @@ export interface ShellProfile {
   unset: Partial<Record<ToolId, string[]>>;
   /** Folders that must exist before the tool starts. */
   dirs: Partial<Record<ToolId, string>>;
+  /** Per tool: why its folder can't be used (the tool stops with exit 66). */
+  broken: Partial<Record<ToolId, string>>;
 }
 
-/** Everything generated shell code needs, computed once from the config. */
+/** Everything generated shell code needs, computed once from the setup. */
 export interface ShellModel {
-  configFile: string;
+  /** Where the generated files come from (the root), for their headers. */
+  origin: string;
+  /** The agentenv version that generated them. */
+  version: string;
   shimsDir: string;
   /** Every spelling of the shims folder, skipped when searching PATH. */
   shimsDirs: string[];
+  /** `<root>/bin`, where the `agentenv` command is installed. */
+  binDir: string;
   shellDir: string;
+  /** The global profile's file, for origin messages. */
+  globalFile: string;
   /** Folder-variable values starting with these were exported by agentenv ("<root>/profiles/"). */
   ownedPrefixes: string[];
   profiles: ShellProfile[];
@@ -31,18 +41,18 @@ export interface ShellModel {
   rules: Array<{ folder: FolderKey; name: string }>;
   labels: Array<{ folder: FolderKey; label: string }>;
   /**
-   * Pinned and rule folders (not your home folder or above): a shim that has to search PATH never
-   * runs a tool from inside them, so a project's own `node_modules/.bin/claude` can't take over.
+   * Approved and rule folders (not your home folder or above): a shim that has to search PATH never runs a tool from
+   * inside them, so a project's own `node_modules/.bin/claude` can't take over.
    */
   projectDirs: FolderKey[];
-  /** Profile used when nothing else matches ("system" when no global is set). */
+  /** The global profile ("system" when none is set). */
   fallback: string;
   fallbackSource: 'global' | 'default';
   respectHandSet: boolean;
-  labelMismatch: Config['settings']['labelMismatch'];
+  labelMismatch: Setup['settings']['labelMismatch'];
   /** Managed variables, in a stable order: folder variables and opt-in ones. */
   managed: Array<{ tool: ToolId; name: string }>;
-  /** Values the current config makes agentenv export, per managed variable: [profile, value]. */
+  /** Values the current setup makes agentenv export, per managed variable: [profile, value]. */
   ours: Record<string, Array<[string, string]>>;
   /** Values the `system` profile clears, per opt-in variable. */
   systemClears: Record<string, string[]>;
@@ -57,7 +67,31 @@ export interface ModelOptions {
   folders?: ReadonlyMap<string, FolderKey>;
 }
 
-export function buildShellModel(config: Config, opts: ModelOptions): ShellModel {
+/** True when profile `p` decides `tool`: it has a folder for it, or a broken one (which stops the tool). */
+export function profileSpeaks(p: ShellProfile, tool: ToolId): boolean {
+  return p.set[tool] !== undefined || p.broken[tool] !== undefined;
+}
+
+/** Names known to the model that don't decide `tool` (the choice for it goes on past them). */
+export function silentFor(m: ShellModel, tool: ToolId): string[] {
+  return m.profiles.filter((p) => !profileSpeaks(p, tool)).map((p) => p.name);
+}
+
+/**
+ * The profile a tool falls back to: the global one if it decides the tool (or is unknown), else system (`passed`:
+ * the global profile that was passed over).
+ */
+export function fallbackFor(
+  m: ShellModel,
+  tool: ToolId,
+): { name: string; source: 'global' | 'default'; passed?: string } {
+  if (m.fallbackSource === 'default') return { name: SYSTEM, source: 'default' };
+  const p = m.profiles.find((x) => x.name === m.fallback);
+  if (p && !profileSpeaks(p, tool)) return { name: SYSTEM, source: 'default', passed: m.fallback };
+  return { name: m.fallback, source: 'global' };
+}
+
+export function buildShellModel(setup: Setup, opts: ModelOptions): ShellModel {
   const shimsDir = path.join(opts.root, 'shims');
   const shimsDirs = [...new Set([shimsDir, path.join(opts.realRoot, 'shims')])];
   const managed: ShellModel['managed'] = [];
@@ -69,29 +103,34 @@ export function buildShellModel(config: Config, opts: ModelOptions): ShellModel 
   const ours: ShellModel['ours'] = Object.fromEntries(managed.map((m) => [m.name, [] as Array<[string, string]>]));
 
   const profiles: ShellProfile[] = [];
-  for (const name of Object.keys(config.profiles).sort()) {
-    const p = config.profiles[name];
-    if (!p) continue;
-    const sp: ShellProfile = { name, set: {}, unset: {}, dirs: {} };
-    if (p.label !== undefined) sp.label = p.label;
+  for (const name of Object.keys(setup.profiles).sort()) {
+    const sp: ShellProfile = { name, set: {}, unset: {}, dirs: {}, broken: {} };
+    const e = entryFor(setup, name);
+    if (!e) {
+      for (const id of TOOL_IDS) sp.broken[id] = `it stands for a profile that is not there`;
+      profiles.push(sp);
+      continue;
+    }
+    if (e.label !== undefined) sp.label = e.label;
     for (const id of TOOL_IDS) {
-      const tc = p.tools[id];
-      if (!tc) continue;
-      const plan = planEnv(config, name, id, {}, { root: opts.realRoot });
+      const tf = e.tools[id];
+      if (!tf) continue;
+      const broken = tf.broken ?? (id === 'claude' ? e.console?.broken : undefined);
+      if (broken !== undefined) {
+        sp.broken[id] = broken;
+        continue;
+      }
+      const plan = planEnv(setup, name, id, {}, { root: opts.realRoot });
       const set = { ...plan.set };
       delete set.AGENTENV_PROFILE;
       sp.set[id] = set;
       sp.unset[id] = plan.unset;
-      sp.dirs[id] = tc.dir;
+      sp.dirs[id] = tf.dir;
       for (const [k, v] of Object.entries(set)) ours[k]?.push([name, v]);
     }
     profiles.push(sp);
   }
-  const systemClears: ShellModel['systemClears'] = {};
-  for (const id of TOOL_IDS) {
-    for (const ov of TOOLS[id].optionalVars ?? [])
-      systemClears[ov.name] = optionalValues(config, id, ov, opts.realRoot);
-  }
+  const systemClears: ShellModel['systemClears'] = { [CONSOLE_VAR]: consoleValues(setup, opts.realRoot) };
 
   const fk = (key: string): FolderKey =>
     opts.folders?.get(key) ?? { key, spellings: [normFolder(key)], ci: process.platform === 'darwin' };
@@ -104,7 +143,7 @@ export function buildShellModel(config: Config, opts: ModelOptions): ShellModel 
     !folder.spellings.some((s) => homes.some((h) => isInside(h, s))) && folder.spellings.every((s) => s !== '/');
   const projectDirs = [
     ...new Map(
-      [...Object.keys(config.trusted), ...Object.keys(config.rules)]
+      [...Object.keys(setup.trusted), ...Object.keys(setup.rules)]
         .map(fk)
         .filter(isProject)
         .map((f) => [f.key, f] as const),
@@ -112,20 +151,23 @@ export function buildShellModel(config: Config, opts: ModelOptions): ShellModel 
   ];
 
   return {
-    configFile: path.join(opts.root, 'config.json'),
+    origin: opts.root,
+    version: VERSION,
     shimsDir,
     shimsDirs,
+    binDir: path.join(opts.root, 'bin'),
     shellDir: path.join(opts.root, 'shell'),
+    globalFile: path.join(opts.root, 'profile'),
     ownedPrefixes: ownedPrefixes([opts.realRoot, opts.root]),
     profiles,
-    trusted: byKey(config.trusted, (folder, name) => ({ folder, name })),
-    rules: byKey(config.rules, (folder, name) => ({ folder, name })),
-    labels: byKey(config.labels, (folder, label) => ({ folder, label })),
+    trusted: byKey(setup.trusted, (folder, name) => ({ folder, name })),
+    rules: byKey(setup.rules, (folder, name) => ({ folder, name })),
+    labels: byKey(setup.labels, (folder, label) => ({ folder, label })),
     projectDirs,
-    fallback: config.global ?? SYSTEM,
-    fallbackSource: config.global ? 'global' : 'default',
-    respectHandSet: config.settings.respectHandSetEnv,
-    labelMismatch: config.settings.labelMismatch,
+    fallback: setup.global ?? SYSTEM,
+    fallbackSource: setup.global ? 'global' : 'default',
+    respectHandSet: setup.settings.respectHandSetEnv,
+    labelMismatch: setup.settings.labelMismatch,
     managed,
     ours,
     systemClears,

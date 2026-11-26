@@ -3,11 +3,14 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { emptyConfig, type Config } from '../src/config.js';
-import { envFor } from '../src/env.js';
-import { createProfile } from '../src/profiles.js';
-import { HAND_SET, resolveProfile } from '../src/resolve.js';
-import { POSIX, sandbox, type Sandbox } from './helpers/sandbox.js';
+import { emptyConfig, type Config } from '../src/legacy.ts';
+import { envFor } from '../src/env.ts';
+import { createProfile, linkProfile } from '../src/profiles.ts';
+import { HAND_SET, resolveProfile } from '../src/resolve.ts';
+import { setupFromConfig } from '../src/setup-model.ts';
+import { keepsCredentials } from '../src/setup.ts';
+import { realRoot, rootFrom } from '../src/store.ts';
+import { POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 let project: string;
@@ -25,8 +28,13 @@ beforeEach(async () => {
 });
 afterEach(() => sb.cleanup());
 
-const resolve = (dir: string, env: Record<string, string> = {}, tool?: 'claude' | 'codex') =>
-  resolveProfile(dir, { env, config: cfg, ...(tool ? { tool } : {}) });
+/** The test's old-style config as a setup, read under `root` (as resolveProfile reads its own root by default). */
+async function setupAt(root: string) {
+  return setupFromConfig(cfg, root, await realRoot(root));
+}
+
+const resolve = async (dir: string, env: Record<string, string> = {}, tool?: 'claude' | 'codex') =>
+  resolveProfile(dir, { env, setup: await setupAt(rootFrom({ env })), ...(tool ? { tool } : {}) });
 
 async function pin(dir: string, text: string, mode = 0o644) {
   const f = path.join(dir, '.agentenv');
@@ -70,6 +78,7 @@ describe('precedence', () => {
 
   it('2. a hand-set tool variable is used as-is', async () => {
     cfg.rules[project] = 'work';
+    cfg.profiles.work!.tools.codex = { dir: path.join(sb.root, 'work-codex') };
     const res = await resolve(sub, { CLAUDE_CONFIG_DIR: '/Users/you/.claude-old' }, 'claude');
     expect(res).toMatchObject({ profile: HAND_SET, source: { kind: 'hand-set', variable: 'CLAUDE_CONFIG_DIR' } });
     // It only applies to that tool, and an empty value counts as unset.
@@ -95,7 +104,9 @@ describe('precedence', () => {
   it('2. a value exported before a rename or remove (under <root>/profiles/) is not hand-set', async () => {
     cfg.rules[project] = 'work';
     const env = { CLAUDE_CONFIG_DIR: path.join(sb.root, 'profiles', 'old', 'claude'), AGENTENV_ACTIVE: 'old' };
-    expect((await resolveProfile(sub, { env, config: cfg, root: sb.root, tool: 'claude' })).profile).toBe('work');
+    expect(
+      (await resolveProfile(sub, { env, setup: await setupAt(sb.root), root: sb.root, tool: 'claude' })).profile,
+    ).toBe('work');
   });
 
   it('1. AGENTENV_PROFILE=system loses to a hand-set folder variable (system = as if agentenv were not installed)', async () => {
@@ -126,7 +137,7 @@ describe('.agentenv files', () => {
     await pin(project, 'work\n');
     const res = await resolve(sub);
     expect(res.profile).toBe('personal');
-    expect(res.warnings[0]?.message).toMatch(/ignoring untrusted .*\.agentenv \(run: agentenv trust/);
+    expect(res.warnings[0]?.message).toMatch(/ignoring .*\.agentenv until you approve it: agentenv trust /);
   });
 
   it('stops trusting a file whose name changed', async () => {
@@ -212,24 +223,50 @@ describe('labels', () => {
 describe('library: createProfile and envFor', () => {
   it('creates 0700 folders under the root and seeds Codex config.toml', async () => {
     const env = { HOME: sb.home };
-    const { profile, created } = await createProfile('work', { root: sb.root, env, label: 'work' });
+    const { setup, created } = await createProfile('work', { root: sb.root, env, label: 'work' });
     expect(created).toHaveLength(2);
-    const codex = profile.tools.codex?.dir ?? '';
+    const codex = setup.profiles.work?.tools.codex?.dir ?? '';
     expect(await fs.readFile(path.join(codex, 'config.toml'), 'utf8')).toMatch(/profile "work"/);
     if (POSIX) expect((await fs.stat(codex)).mode & 0o777).toBe(0o700);
     const plan = await envFor('work', 'codex', { base: { PATH: '/bin', OPENAI_API_KEY: 'k' }, root: sb.root });
     expect(plan.env).toEqual({ PATH: '/bin', CODEX_HOME: codex, AGENTENV_PROFILE: 'work' });
   });
 
-  it('re-creates a missing created folder (with its seed), or fails when asked not to', async () => {
-    const { profile } = await createProfile('work', { root: sb.root, env: { HOME: sb.home } });
-    const codex = profile.tools.codex?.dir ?? '';
-    await fs.rm(codex, { recursive: true });
-    await expect(envFor('work', 'codex', { base: {}, root: sb.root, createMissing: false })).rejects.toMatchObject({
-      exitCode: 66,
+  it('sets auth on the created tools it is given (keep-env), and envFor can leave the profile name out', async () => {
+    const env = { HOME: sb.home };
+    const keyed = await createProfile('keys', { root: sb.root, env, tools: ['claude'], auth: 'api-key' });
+    expect(keepsCredentials(keyed.setup, 'keys', 'claude')).toBe(true);
+    const plan = await envFor('keys', 'claude', {
+      base: { PATH: '/bin', ANTHROPIC_API_KEY: 'k', AGENTENV_PROFILE: 'other' },
+      root: sb.root,
+      announceProfile: false,
     });
-    const plan = await envFor('work', 'codex', { base: {}, root: sb.root });
-    expect(plan.warnings[0]?.code).toBe('recreated-folder');
+    expect(plan.env).toEqual({
+      PATH: '/bin',
+      ANTHROPIC_API_KEY: 'k',
+      CLAUDE_CONFIG_DIR: keyed.setup.profiles.keys?.tools.claude?.dir,
+    });
+    // Adding another tool with auth "plan" leaves the first one as it was.
+    const both = await createProfile('keys', { root: sb.root, env, tools: ['codex'], auth: 'plan' });
+    expect(keepsCredentials(both.setup, 'keys', 'claude')).toBe(true);
+    expect(keepsCredentials(both.setup, 'keys', 'codex')).toBe(false);
+    const back = await createProfile('keys', { root: sb.root, env, tools: ['claude'], auth: 'plan' });
+    expect(keepsCredentials(back.setup, 'keys', 'claude')).toBe(false);
+    await expect(fs.stat(path.join(sb.root, 'profiles', 'keys', 'keep-env'))).rejects.toThrow();
+    expect(back.created).toEqual([]);
+  });
+
+  it('a real folder deleted by hand leaves the profile without that tool; a link whose folder is gone stops (66)', async () => {
+    const work = await createProfile('work', { root: sb.root, env: { HOME: sb.home } });
+    const codex = work.setup.profiles.work?.tools.codex?.dir ?? '';
+    await fs.rm(codex, { recursive: true });
+    await expect(envFor('work', 'codex', { base: {}, root: sb.root })).rejects.toMatchObject({ exitCode: 65 });
+    // `add` makes it again, with its seed.
+    await createProfile('work', { root: sb.root, env: { HOME: sb.home }, tools: ['codex'] });
     expect(await fs.readFile(path.join(codex, 'config.toml'), 'utf8')).toMatch(/cli_auth_credentials_store/);
+    const side = await sb.mkdir('home/.claude-side');
+    await linkProfile('side', { claude: side }, { root: sb.root, env: { HOME: sb.home } });
+    await fs.rm(side, { recursive: true });
+    await expect(envFor('side', 'claude', { base: {}, root: sb.root })).rejects.toMatchObject({ exitCode: 66 });
   });
 });

@@ -1,15 +1,18 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { findOnPath } from '../bin.js';
-import { profileOf, realRoot, type Config } from '../config.js';
-import { envFor } from '../env.js';
-import { AgentenvError, EXIT } from '../errors.js';
-import { isValidName, SYSTEM } from '../paths.js';
-import { shimsDir, shimTarget } from '../rehash.js';
-import { HAND_SET, isHandSet, resolveProfile, type Resolution } from '../resolve.js';
-import { checkRunnable, replaceProcess } from '../run.js';
-import { isToolId, toolForBin, TOOLS, type ToolId } from '../tools.js';
-import { load, note, printWarnings, usage, type Ctx } from './context.js';
+import { findOnPath, isExecutableFile } from '../bin.ts';
+import { envFor } from '../env.ts';
+import { AgentenvError, EXIT } from '../errors.ts';
+import { isValidName, SYSTEM } from '../paths.ts';
+import { shimsDir, shimTarget } from '../rehash.ts';
+import { describeSource, HAND_SET, isHandSet, resolveProfile, type Resolution } from '../resolve.ts';
+import { checkRunnable, replaceProcess } from '../run.ts';
+import { entryFor, type Setup } from '../setup-model.ts';
+import { realRoot } from '../store.ts';
+import { isToolId, toolForBin, TOOLS, type ToolId } from '../tools.ts';
+import { debug, load, note, printWarnings, usage, type Ctx } from './context.ts';
 
 async function skipDirs(ctx: Ctx): Promise<string[]> {
   return [shimsDir(ctx.root), shimsDir(await realRoot(ctx.root))];
@@ -22,18 +25,36 @@ export async function toolBinary(ctx: Ctx, id: ToolId): Promise<string | undefin
   );
 }
 
-/** Picks the profile: --profile wins (like AGENTENV_PROFILE), then the usual order. */
+/** Picks the profile: --profile wins (like AGENTENV_PROFILE, and a tool it has no folder for stops), then the usual order. */
 async function pick(
   ctx: Ctx,
-  config: Config,
+  setup: Setup,
   profile: string | undefined,
   tool: ToolId | undefined,
 ): Promise<Resolution> {
   if (profile !== undefined) {
     if (!isValidName(profile)) throw usage(`invalid profile name "${profile}"`, ctx.command);
-    return resolveProfile(ctx.cwd, { env: { ...ctx.env, AGENTENV_PROFILE: profile }, root: ctx.root, config });
+    if (
+      tool &&
+      profile !== SYSTEM &&
+      Object.hasOwn(setup.profiles, profile) &&
+      entryFor(setup, profile) &&
+      !entryFor(setup, profile)?.tools[tool]
+    )
+      throw new AgentenvError('tool-not-in-profile', `profile "${profile}" has no ${TOOLS[tool].bin} folder`, {
+        exitCode: EXIT.toolNotInProfile,
+        hint: `run: agentenv add ${profile} --tools ${tool}, or: agentenv link ${profile} --${tool} <folder>`,
+      });
+    return resolveProfile(ctx.cwd, { env: { ...ctx.env, AGENTENV_PROFILE: profile }, root: ctx.root, setup });
   }
-  return resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, config, ...(tool ? { tool } : {}) });
+  const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, ...(tool ? { tool } : {}) });
+  for (const p of res.passedOver ?? [])
+    debug(
+      ctx,
+      `${describeSource(p.source)}: "${p.profile}", which has no ${tool ? TOOLS[tool].bin : ''} folder; going on`,
+    );
+  debug(ctx, `${describeSource(res.source)}: "${res.profile}"`);
+  return res;
 }
 
 function checkResolution(ctx: Ctx, res: Resolution): void {
@@ -43,16 +64,62 @@ function checkResolution(ctx: Ctx, res: Resolution): void {
     res.warnings.filter((w) => w.code !== 'unknown-profile'),
   );
   if (!res.known) {
-    throw new AgentenvError('unknown-profile', `unknown profile "${res.profile}"`, {
+    throw new AgentenvError('unknown-profile', `unknown profile "${res.profile}" (${describeSource(res.source)})`, {
       exitCode: EXIT.unknownProfile,
-      hint: 'see: agentenv list',
+      hint: 'see: agentenv profiles',
     });
   }
   if (res.blocked) {
-    throw new AgentenvError('blocked', 'not starting: settings.labelMismatch is "block"', {
+    throw new AgentenvError('blocked', 'not starting: the label-mismatch setting is "block"', {
       exitCode: EXIT.blocked,
       hint: 'set AGENTENV_ALLOW_MISMATCH=1 to start anyway',
     });
+  }
+}
+
+/** The folders hooks come from: AGENTENV_HOOK_PATH, `<root>/agentenv.d`, then each plugin's `etc/agentenv.d`. */
+export async function hookDirs(ctx: Ctx): Promise<string[]> {
+  const out: string[] = [];
+  for (const d of (ctx.env.AGENTENV_HOOK_PATH ?? '').split(':')) if (d && path.isAbsolute(d)) out.push(d);
+  out.push(path.join(ctx.root, 'agentenv.d'));
+  const plugins = path.join(ctx.root, 'plugins');
+  for (const p of (await fs.readdir(plugins).catch(() => [] as string[])).sort())
+    out.push(path.join(plugins, p, 'etc', 'agentenv.d'));
+  return out;
+}
+
+/** The hook scripts for a command (`exec`, `rehash`), in order: executable files in `<dir>/<command>/`. */
+export async function hookScripts(ctx: Ctx, command: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const d of await hookDirs(ctx)) {
+    const dir = path.join(d, command);
+    for (const f of (await fs.readdir(dir).catch(() => [] as string[])).sort()) {
+      if (f.startsWith('.')) continue;
+      const file = path.join(dir, f);
+      if (await isExecutableFile(file)) out.push(file);
+    }
+  }
+  return out;
+}
+
+/**
+ * Runs each hook for `command` (never sources it): it gets AGENTENV_ROOT, AGENTENV_PROFILE, AGENTENV_COMMAND and
+ * AGENTENV_COMMAND_PATH, and can stop the command with a non-zero exit, but can't change its variables.
+ */
+export async function runHooks(ctx: Ctx, command: string, vars: Record<string, string>): Promise<void> {
+  for (const file of await hookScripts(ctx, command)) {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(ctx.env)) if (v !== undefined) env[k] = v;
+    Object.assign(env, { AGENTENV_ROOT: ctx.root }, vars);
+    const code = await new Promise<number>((resolve) => {
+      const child = spawn(file, [], { stdio: ['ignore', 'inherit', 'inherit'], env, cwd: ctx.physicalCwd });
+      child.on('error', () => resolve(126));
+      child.on('exit', (c, sig) => resolve(sig ? 128 : (c ?? 1)));
+    });
+    if (code !== 0)
+      throw new AgentenvError('hook-stopped', `the ${command} hook ${file} stopped it (exit ${code})`, {
+        exitCode: code,
+      });
   }
 }
 
@@ -81,7 +148,7 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
   const rest = args.slice(i + 1);
   if (command === undefined || command === '') throw usage('give the command to run', ctx.command);
 
-  const { config } = await load(ctx);
+  const { setup } = await load(ctx);
   let file: string | undefined;
   if (command.includes('/') || (process.platform === 'win32' && command.includes('\\'))) {
     file = path.resolve(ctx.physicalCwd, command);
@@ -98,7 +165,7 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
   }
   const binName = (f: string) => path.basename(f).replace(/\.(exe|cmd|bat)$/i, '');
   const tool = (toolForBin(binName(command)) ?? toolForBin(binName(file)))?.id;
-  const res = await pick(ctx, config, profile, tool);
+  const res = await pick(ctx, setup, profile, tool);
   const roots = [ctx.root, await realRoot(ctx.root)];
   let env: Record<string, string>;
   if (res.source.kind === 'hand-set') {
@@ -110,17 +177,23 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
     if (tool) tools = [tool];
     else if (res.profile === SYSTEM) tools = [];
     else {
-      const p = profileOf(config, res.profile);
-      tools = (Object.keys(p?.tools ?? {}) as ToolId[]).filter(
+      const e = entryFor(setup, res.profile);
+      tools = (Object.keys(e?.tools ?? {}) as ToolId[]).filter(
         (id) =>
-          res.source.kind === 'env' || !config.settings.respectHandSetEnv || !isHandSet(config, id, ctx.env, { roots }),
+          res.source.kind === 'env' || !setup.settings.respectHandSetEnv || !isHandSet(setup, id, ctx.env, { roots }),
       );
     }
-    const plan = await envFor(res.profile, tools, { base: ctx.env, root: ctx.root, config, createMissing: false });
+    const plan = await envFor(res.profile, tools, { base: ctx.env, root: ctx.root, setup });
     printWarnings(ctx, plan.warnings);
     env = plan.env;
+    if (res.passedOver?.length) env.AGENTENV_PROFILE = res.passedOver[0]?.profile ?? res.profile;
   }
   await checkRunnable(file);
+  await runHooks(ctx, 'exec', {
+    AGENTENV_PROFILE: res.profile,
+    AGENTENV_COMMAND: command,
+    AGENTENV_COMMAND_PATH: file,
+  });
   return replaceProcess(file, rest, env);
 }
 
@@ -138,8 +211,8 @@ export async function cmdLogin(ctx: Ctx, args: string[]): Promise<number> {
   const id = positionals[0];
   if (!id || !isToolId(id) || positionals.length > 1) throw usage('give the tool: claude or codex', ctx.command);
   const t = TOOLS[id];
-  const { config } = await load(ctx);
-  const res = await pick(ctx, config, profile, id);
+  const { setup } = await load(ctx);
+  const res = await pick(ctx, setup, profile, id);
   if (res.source.kind === 'hand-set') {
     throw new AgentenvError('hand-set', `${t.homeVar} is set by hand in this environment`, {
       hint: `unset it, or pick a profile: agentenv login ${id} --profile <name>`,
@@ -154,11 +227,11 @@ export async function cmdLogin(ctx: Ctx, args: string[]): Promise<number> {
   const real = await toolBinary(ctx, id);
   if (!real)
     throw new AgentenvError('not-found', `${t.bin} is not installed (not found on PATH)`, { exitCode: EXIT.notFound });
-  const plan = await envFor(res.profile, id, { base: ctx.env, root: ctx.root, config, createMissing: false });
+  const plan = await envFor(res.profile, id, { base: ctx.env, root: ctx.root, setup });
   printWarnings(ctx, plan.warnings);
-  const p = profileOf(config, res.profile);
+  const label = entryFor(setup, res.profile)?.label;
   ctx.err(
-    `agentenv: signing in to ${t.name} for profile "${res.profile}"${p?.label ? ` (${p.label})` : ''}, folder ${plan.set[t.homeVar] ?? ''}`,
+    `agentenv: signing in to ${t.name} for profile "${res.profile}"${label ? ` (${label})` : ''}, folder ${plan.set[t.homeVar] ?? ''}`,
   );
   note(
     ctx,

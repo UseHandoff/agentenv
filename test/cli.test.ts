@@ -3,8 +3,9 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { keychainNames } from '../src/keychain.js';
-import { fakeOutput, fingerprint, diffFingerprints, POSIX, sandbox, type Sandbox } from './helpers/sandbox.js';
+import { keychainNames } from '../src/keychain.ts';
+import { loadSetup } from '../src/setup.ts';
+import { fakeOutput, fingerprint, diffFingerprints, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 let acme: string;
@@ -21,15 +22,16 @@ async function ok(args: string[], opts: { cwd?: string; env?: Record<string, str
   return r;
 }
 
+/** The setup as agentenv reads it, as plain JSON (tests poke at it freely). */
 async function config() {
-  return JSON.parse(await fs.readFile(path.join(sb.root, 'config.json'), 'utf8'));
+  return JSON.parse(JSON.stringify(await loadSetup({ root: sb.root })));
 }
 
 describe.skipIf(!POSIX)('setup commands', () => {
   it('init creates the root (0700), config, shims and hooks, prints the startup lines, and is safe to re-run', async () => {
     const r = await ok(['init']);
     expect(r.stdout).toContain('source "$HOME/.agentenv/shell/agentenv.zsh"');
-    expect(r.stdout).toContain('agentenv never edits these files for you');
+    expect(r.stdout).toContain('let agentenv add it for your shell: agentenv init zsh');
     if (POSIX) {
       expect((await fs.stat(sb.root)).mode & 0o777).toBe(0o700);
       expect((await fs.stat(path.join(sb.root, 'config.json'))).mode & 0o777).toBe(0o600);
@@ -48,7 +50,7 @@ describe.skipIf(!POSIX)('setup commands', () => {
 
   it('init spots hand-set folder variables and suggests adopt', async () => {
     const r = await ok(['init'], { env: { CLAUDE_CONFIG_DIR: '/Users/you/.claude-work' } });
-    expect(r.stdout).toContain('agentenv adopt <name> --claude /Users/you/.claude-work');
+    expect(r.stdout).toContain('agentenv link <name> --claude /Users/you/.claude-work');
   });
 
   it('add creates 0700 folders and seeds Codex config.toml; bad names fail', async () => {
@@ -92,9 +94,9 @@ describe.skipIf(!POSIX)('setup commands', () => {
     expect(r.stderr).toMatch(/ends with "\/"/);
     const cfg = await config();
     expect(cfg.profiles.work).toMatchObject({
-      adopted: true,
-      tools: { claude: { dir: `${mine}/` }, codex: { dir: codex } },
+      tools: { claude: { dir: `${mine}/`, kind: 'link' }, codex: { dir: codex, kind: 'link' } },
     });
+    expect(await fs.readlink(path.join(sb.root, 'profiles', 'work', 'claude'))).toBe(`${mine}/`);
     expect(diffFingerprints(before, await fingerprint(mine))).toEqual([]);
     await expect(fs.access(path.join(codex, 'config.toml'))).rejects.toThrow();
     expect((await sb.run(['adopt', 'x', '--claude', '~/.claude'])).stderr).toMatch(/"~" is not expanded/);
@@ -112,40 +114,41 @@ describe.skipIf(!POSIX)('setup commands', () => {
     ]) {
       const r = await sb.run(['adopt', 'normal', ...args]);
       expect(r.code).toBe(2);
-      expect(r.stderr).toMatch(/is your normal (Claude Code|Codex CLI) folder: agentenv doesn't adopt it/);
+      expect(r.stderr).toMatch(/is your normal (Claude Code|Codex CLI) folder: agentenv doesn't link it/);
     }
     await expect(fs.access(path.join(sb.root, 'config.json'))).rejects.toThrow(); // nothing was registered
   });
 
-  it('init prints the one line for your shell, with $HOME, and notes credential variables', async () => {
+  it('init adds its marked block for your shell ($HOME spelled), --print only says the line, and notes credential variables', async () => {
     const zsh = await ok(['init'], { env: { SHELL: '/bin/zsh', ANTHROPIC_API_KEY: 'sk-ant-decoy' } });
-    expect(zsh.stdout).toContain('Add this line at the end of ~/.zshrc');
-    expect(zsh.stdout).toContain('  source "$HOME/.agentenv/shell/agentenv.zsh"');
-    expect(zsh.stdout).not.toContain('agentenv.bash');
+    expect(zsh.stdout).toContain(`Added agentenv's block to ${sb.home}/.zshrc`);
+    const rc = await fs.readFile(path.join(sb.home, '.zshrc'), 'utf8');
+    expect(rc).toContain('[ -f "$HOME/.agentenv/shell/agentenv.zsh" ] && . "$HOME/.agentenv/shell/agentenv.zsh"');
     expect(zsh.stdout).toMatch(/Set in this shell: ANTHROPIC_API_KEY/);
     expect(zsh.stdout).not.toContain('sk-ant-decoy');
-    const bash = await ok(['init'], { env: { SHELL: '/bin/bash' } });
-    expect(bash.stdout).toContain(process.platform === 'darwin' ? '~/.bash_profile' : '~/.bashrc');
-    expect(bash.stdout).toContain('source "$HOME/.agentenv/shell/agentenv.bash"');
+    expect((await ok(['init'], { env: { SHELL: '/bin/zsh' } })).stdout).toContain('already loads agentenv');
+    const print = await ok(['init', '--print'], { env: { SHELL: '/bin/bash' } });
+    expect(print.stdout).toContain(process.platform === 'darwin' ? '~/.bash_profile' : '~/.bashrc');
+    expect(print.stdout).toContain('source "$HOME/.agentenv/shell/agentenv.bash"');
+    await expect(fs.access(path.join(sb.home, '.bashrc'))).rejects.toThrow();
+    expect((await ok(['init', '--remove'], { env: { SHELL: '/bin/zsh' } })).stdout).toContain('Took');
+    expect(await fs.readFile(path.join(sb.home, '.zshrc'), 'utf8')).toBe('');
   });
 
-  it('add never reuses a folder that belongs to another profile', async () => {
+  it('add refuses a name that is another name for a renamed profile (its folders are held there)', async () => {
     await ok(['init']);
     await ok(['add', 'work', '--label', 'work']);
     const before = (await config()).profiles.work.tools;
     await ok(['rename', 'work', 'acme']);
-    const r = await ok(['add', 'work', '--label', 'work']);
-    expect(r.stderr).toMatch(/belongs to profile "acme".*so "work" gets .*profiles\/work-2/);
+    const r = await sb.run(['add', 'work', '--label', 'work']);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/profiles\/work keeps folders for profile "acme"/);
     const cfg = await config();
-    expect(cfg.profiles.acme.tools).toEqual(before);
-    expect(cfg.profiles.work.tools.claude.dir).toMatch(/profiles\/work-2\/claude$/);
-    expect(cfg.profiles.work.tools.codex.dir).toMatch(/profiles\/work-2\/codex$/);
+    expect(cfg.profiles.acme.tools.claude.dir).toBe(before.claude.dir);
+    expect(cfg.profiles.acme.tools.codex.dir).toBe(before.codex.dir);
+    expect(cfg.profiles.work.aliasOf).toBe('acme');
     const doc = await sb.run(['doctor', '--no-versions']);
     expect(doc.stdout).not.toMatch(/share the/);
-    // A folder left by a removed profile is reused, with a plain warning about its login.
-    await ok(['remove', 'acme']);
-    const again = await ok(['add', 'other']);
-    expect(again.stderr).not.toMatch(/reusing|belongs to no profile/);
     const back = await ok(['add', 'work2']);
     expect(back.stderr).toBe('');
   });
@@ -155,7 +158,7 @@ describe.skipIf(!POSIX)('setup commands', () => {
     await ok(['add', 'work']);
     await ok(['remove', 'work']);
     const r = await ok(['add', 'work']);
-    expect(r.stderr).toMatch(/belongs to no profile .*with any Claude Code login still in it/);
+    expect(r.stderr).toMatch(/belonged to no profile .*with any Claude Code login still in it/);
   });
 
   it('add --copy-from leaves credential settings out and writes settings.json 0600', async () => {
@@ -200,7 +203,7 @@ describe.skipIf(!POSIX)('choosing', () => {
     expect((await ok(['global'])).stdout.trim()).toBe('system');
     await ok(['global', 'personal']);
     expect((await ok(['global'])).stdout.trim()).toBe('personal');
-    expect((await ok(['current'])).stdout.trim()).toBe('personal (set by agentenv global)');
+    expect((await ok(['current'])).stdout).toContain(`personal (set by ${sb.root}/profile)`);
     expect((await sb.run(['global', 'nope'])).code).toBe(64);
     await ok(['global', 'system']);
     expect((await config()).global).toBeUndefined();
@@ -209,7 +212,7 @@ describe.skipIf(!POSIX)('choosing', () => {
   it('local writes .agentenv, trusts it, and explains itself', async () => {
     await sb.mkdir('home/Code/acme/.git/info');
     const r = await ok(['local', 'work'], { cwd: acme });
-    expect(r.stdout).toContain(`Wrote ${acme}/.agentenv ("work") and trusted it.`);
+    expect(r.stdout).toContain(`Wrote ${acme}/.agentenv ("work") and approved it.`);
     expect(r.stdout).toContain('.git/info/exclude');
     expect(await fs.readFile(path.join(acme, '.agentenv'), 'utf8')).toBe('work\n');
     expect((await config()).trusted[acme]).toBe('work');
@@ -240,7 +243,7 @@ describe.skipIf(!POSIX)('choosing', () => {
   it('trust shows the file, checks it, and trusts it', async () => {
     await fs.writeFile(path.join(acme, '.agentenv'), '# from the repo\nwork\n');
     const cur = await ok(['current'], { cwd: acme });
-    expect(cur.stderr).toMatch(/ignoring untrusted/);
+    expect(cur.stderr).toMatch(/until you approve it: agentenv trust/);
     const r = await ok(['trust'], { cwd: acme });
     expect(r.stdout).toContain('  | # from the repo');
     expect((await ok(['current'], { cwd: acme })).stdout.trim()).toBe(`work (set by ${acme}/.agentenv)`);
@@ -282,7 +285,10 @@ describe.skipIf(!POSIX)('choosing', () => {
 
   it('shell prints the export line without the hook', async () => {
     const r = await ok(['shell', 'work']);
-    expect(r.stdout.trim()).toBe('export AGENTENV_PROFILE=work');
+    expect(r.stdout).toBe("export AGENTENV_PROFILE_OLD=''\nexport AGENTENV_PROFILE=work\n");
+    const back = await ok(['shell', '-'], { env: { AGENTENV_PROFILE: 'work', AGENTENV_PROFILE_OLD: 'personal' } });
+    expect(back.stdout).toBe('export AGENTENV_PROFILE_OLD=work\nexport AGENTENV_PROFILE=personal\n');
+    expect((await sb.run(['shell', '-'])).code).toBe(1);
     expect(r.stderr).toMatch(/needs|only when the hook is loaded/);
     expect((await sb.run(['shell', 'nope'])).code).toBe(64);
     expect((await ok(['shell'], { env: { AGENTENV_PROFILE: 'work' } })).stdout.trim()).toBe('work');
@@ -309,19 +315,22 @@ describe.skipIf(!POSIX)('choosing', () => {
     expect(await fs.readFile(path.join(acme, '.agentenv'), 'utf8')).toBe('job\n');
     expect((await ok(['current'], { cwd: acme })).stdout.trim()).toBe(`job (set by ${acme}/.agentenv)`);
     let cfg = await config();
-    expect(cfg.profiles.job.tools).toEqual(dirs);
+    expect(cfg.profiles.job.tools.claude.dir).toBe(dirs.claude.dir);
+    expect(cfg.profiles.job.tools.codex.dir).toBe(dirs.codex.dir);
     expect(cfg.global).toBe('job');
+    expect((await ok(['current'], { cwd: noted })).stdout).toContain('work (set by'); // the old name still works
 
     const rm = await ok(['remove', 'job']);
-    expect(rm.stdout).toContain('Nothing was deleted');
+    expect(rm.stdout).toContain('Nothing of yours was deleted');
     expect(rm.stdout).toContain(`rm -rf ${dirs.claude.dir}`);
-    // Adopted folders are yours: no delete commands for them.
+    // Linked folders are yours: no delete commands for them.
     const mine = await sb.mkdir('home/.claude-old');
-    await ok(['adopt', 'old', '--claude', mine]);
+    await ok(['link', 'old', '--claude', mine]);
     const rmOld = await ok(['remove', 'old']);
     expect(rmOld.stdout).not.toContain('rm -rf');
     expect(rmOld.stdout).not.toContain('security delete-generic-password');
-    expect(rmOld.stdout).toContain("adopted: agentenv didn't create this folder; it is yours");
+    expect(rmOld.stdout).toContain('the folders they point at are yours');
+    await fs.access(mine);
     if (process.platform === 'darwin') {
       const [cred] = keychainNames(dirs.claude.dir, 'tester').services;
       expect(rm.stdout).toContain(`security delete-generic-password -a tester -s '${cred}'`);
@@ -375,7 +384,13 @@ describe.skipIf(!POSIX)('inspecting', () => {
     expect((await ok(['local', '--help'])).stdout).toBe('usage: agentenv local [<name>] [--no-file] [--unset]\n');
     expect((await ok(['help', 'which'])).stdout).toMatch(/^usage: agentenv which/);
     const help = (await ok(['help'])).stdout;
-    for (const s of ['list [--json]', 'status [--system] [--json]', '--no-versions', '--fish', '-p N'])
+    for (const s of [
+      'profiles [--bare] [--skip-aliases] [--json]',
+      'status [--system] [--json]',
+      '--no-versions',
+      '--fish',
+      '-p N',
+    ])
       expect(help).toContain(s);
     const exec = await sb.run(['exec', '--profile', 'nope', 'claude'], { cwd: acme });
     expect(exec.code).toBe(64);
@@ -383,10 +398,10 @@ describe.skipIf(!POSIX)('inspecting', () => {
   });
 
   it('shell prints POSIX syntax unless --fish, whatever $SHELL says', async () => {
-    expect((await ok(['shell', 'work'], { env: { SHELL: '/usr/bin/fish' } })).stdout.trim()).toBe(
-      'export AGENTENV_PROFILE=work',
+    expect((await ok(['shell', 'work'], { env: { SHELL: '/usr/bin/fish' } })).stdout).toContain(
+      'export AGENTENV_PROFILE=work\n',
     );
-    expect((await ok(['shell', 'work', '--fish'])).stdout.trim()).toBe('set -gx AGENTENV_PROFILE work');
+    expect((await ok(['shell', 'work', '--fish'])).stdout).toContain('set -gx AGENTENV_PROFILE work\n');
   });
 
   it('config changes keep the binary a shim runs; only rehash looks it up again, never in a project', async () => {
@@ -423,14 +438,10 @@ describe.skipIf(!POSIX)('inspecting', () => {
     expect(doc.stdout).toMatch(/the claude shim runs .*other-bin\/claude, but PATH now finds .*fake-bin\/claude first/);
   });
 
-  it('current and explain warn when config.json was edited by hand without a rehash', async () => {
-    const file = path.join(sb.root, 'config.json');
-    const cfg = await config();
-    cfg.settings.respectHandSetEnv = false;
-    await fs.writeFile(file, JSON.stringify(cfg));
-    expect((await ok(['current'], { cwd: acme })).stderr).toMatch(
-      /out of date with config.json .*run: agentenv rehash/,
-    );
+  it('current and explain warn when a setting was edited by hand without a rehash', async () => {
+    await fs.mkdir(path.join(sb.root, 'settings'), { recursive: true });
+    await fs.writeFile(path.join(sb.root, 'settings', 'hand-set'), 'ignore\n');
+    expect((await ok(['current'], { cwd: acme })).stderr).toMatch(/out of date with your setup .*run: agentenv rehash/);
     await ok(['rehash']);
     expect((await ok(['current'], { cwd: acme })).stderr).toBe('');
   });
@@ -471,7 +482,7 @@ describe.skipIf(!POSIX)('inspecting', () => {
     await fs.writeFile(codexToml, '# emptied\n');
     const r = await sb.run(['doctor', '--no-versions'], { cwd: cloned });
     expect(r.code).toBe(1);
-    expect(r.stdout).toMatch(/\.agentenv \(says "work"\) is not trusted/);
+    expect(r.stdout).toMatch(/\.agentenv \(says "work"\) isn't approved/);
     expect(r.stdout).toMatch(/lacks file sign-in storage/);
   });
 });

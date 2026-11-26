@@ -1,17 +1,18 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { own, profileNames, realRoot, type Config } from '../config.js';
-import { AgentenvError, EXIT } from '../errors.js';
-import { sameFolderKeys } from '../folders.js';
-import { lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from '../fsutil.js';
-import { ancestors, assertLabel, assertShellSafePath, homeFrom, isInside, SYSTEM, toolFolderReason } from '../paths.js';
-import { PIN_FILE, readPin } from '../pin.js';
-import { describeSource, isHandSet, resolveProfile } from '../resolve.js';
-import { sanitize } from '../text.js';
-import { TOOL_IDS, TOOLS } from '../tools.js';
-import { commit, load, parse, printWarnings, shq, staleNote, usage, type Ctx } from './context.js';
-import { assertKnown } from './profiles.js';
+import { AgentenvError, EXIT } from '../errors.ts';
+import { sameFolderKeys } from '../folders.ts';
+import { lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from '../fsutil.ts';
+import { pinFolder } from '../local.ts';
+import { ancestors, assertLabel, assertShellSafePath, SYSTEM } from '../paths.ts';
+import { parsePin, PIN_FILE, readPin } from '../pin.ts';
+import { describeSource, isHandSet, resolveProfile, startDir, type Resolution } from '../resolve.ts';
+import { realRoot } from '../store.ts';
+import { sanitize } from '../text.ts';
+import { TOOL_IDS, TOOLS } from '../tools.ts';
+import { commit, debug, load, parse, printWarnings, regenerate, shq, staleNote, usage, type Ctx } from './context.ts';
+import { assertKnown } from './profiles.ts';
 
 /** The spellings of a folder to record: the real path, plus $PWD's when it differs. */
 async function spellings(ctx: Ctx, dir: string): Promise<string[]> {
@@ -30,36 +31,20 @@ async function dropSameFolder(map: Record<string, string>, dirs: readonly string
   return keys.length > 0;
 }
 
-/** Why `local` must not write a pin file in `dir`, if it must not. */
-async function protectedFolder(ctx: Ctx, config: Config, dir: string): Promise<string | undefined> {
-  const real = await realpathOrSelf(dir);
-  const home = homeFrom(ctx.env);
-  const reason = toolFolderReason(dir, home) ?? toolFolderReason(real, await realpathOrSelf(home));
-  if (reason) return reason;
-  if (isInside(dir, ctx.root) || isInside(real, await realRoot(ctx.root))) return "it is inside agentenv's own folder";
-  for (const [name, p] of Object.entries(config.profiles)) {
-    for (const id of TOOL_IDS) {
-      const tc = p.tools[id];
-      if (tc && (isInside(dir, tc.dir) || isInside(real, await realpathOrSelf(tc.dir))))
-        return `it is inside profile "${name}"'s ${TOOLS[id].bin} folder`;
-    }
-  }
-  return undefined;
-}
-
 export async function cmdGlobal(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(ctx, args, { unset: { type: 'boolean' } }, 1);
-  const { config } = await load(ctx);
   const name = values.unset ? SYSTEM : positionals[0];
   if (name === undefined) {
-    ctx.out(config.global ?? SYSTEM);
+    ctx.out((await load(ctx)).setup.global ?? SYSTEM);
     return 0;
   }
-  assertKnown(profileNames(config), name);
-  if (name === SYSTEM) delete config.global;
-  else config.global = name;
-  await commit(ctx, config);
-  ctx.out(name === SYSTEM ? 'Global default: system (your normal setup).' : `Global default: ${name}.`);
+  await commit(ctx, (s) => {
+    assertKnown(s, name);
+    if (name === SYSTEM) delete s.global;
+    else s.global = name;
+    return Promise.resolve();
+  });
+  ctx.out(name === SYSTEM ? 'Global profile: system (your normal setup).' : `Global profile: ${name}.`);
   return 0;
 }
 
@@ -70,7 +55,7 @@ async function gitHint(ctx: Ctx, dir: string, name: string): Promise<void> {
     const exclude = git.isDirectory() ? path.join(d, '.git', 'info', 'exclude') : '.git/info/exclude of this repo';
     ctx.out(`To keep it out of git without touching .gitignore, add ".agentenv" to ${exclude}`);
     ctx.out(
-      `Trust is tied to this folder's path: a git worktree, a copy or a fresh clone elsewhere is not trusted and uses the default instead. For a tree of repos, use a folder rule on the parent: cd ${shq(path.dirname(d))} && agentenv local --no-file ${name}`,
+      `The approval is tied to this folder's path: a git worktree, a copy or a fresh clone elsewhere isn't approved and uses the default instead (approve it there with: agentenv trust). For a tree of repos, use a folder rule on the parent: cd ${shq(path.dirname(d))} && agentenv local --no-file ${name}`,
     );
     return;
   }
@@ -78,40 +63,39 @@ async function gitHint(ctx: Ctx, dir: string, name: string): Promise<void> {
 
 export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(ctx, args, { 'no-file': { type: 'boolean' }, unset: { type: 'boolean' } }, 1);
-  const { config } = await load(ctx);
   const here = await spellings(ctx, '.');
   const file = path.join(ctx.physicalCwd, PIN_FILE);
 
   if (values.unset) {
     const pin = await readPin(ctx.physicalCwd);
-    const trustedHere = await sameFolderKeys(config.trusted, here);
-    let removedFile = false;
-    if (!values['no-file'] && pin.kind === 'ok' && trustedHere.some((d) => own(config.trusted, d) === pin.name)) {
-      await fs.rm(file);
-      removedFile = true;
-    }
-    let changed = removedFile;
-    if (await dropSameFolder(config.rules, here)) changed = true;
-    if (!values['no-file'] && (await dropSameFolder(config.trusted, here))) changed = true;
-    if (!changed) {
+    const { setup } = await load(ctx);
+    const approvedHere = await sameFolderKeys(setup.trusted, here);
+    const fileGoes = !values['no-file'] && pin.kind === 'ok' && approvedHere.some((d) => setup.trusted[d] === pin.name);
+    const ruleHere = (await sameFolderKeys(setup.rules, here)).length > 0;
+    if (!fileGoes && !ruleHere && !(approvedHere.length && !values['no-file'])) {
       ctx.out('No local setting here.');
       return 0;
     }
-    await commit(ctx, config);
-    ctx.out(removedFile ? `Removed ${file} and its trust entry.` : 'Removed the local setting for this folder.');
-    if (!removedFile && pin.kind === 'ok' && !values['no-file'])
-      ctx.out(`${file} was left in place (it wasn't one you trusted).`);
+    await commit(ctx, async (s) => {
+      if (fileGoes) await fs.rm(file);
+      await dropSameFolder(s.rules, here);
+      if (!values['no-file']) await dropSameFolder(s.trusted, here);
+    });
+    ctx.out(fileGoes ? `Removed ${file} and its approval.` : 'Removed the local setting for this folder.');
+    if (!fileGoes && pin.kind === 'ok' && !values['no-file'])
+      ctx.out(`${file} was left in place (it wasn't one you approved).`);
     return 0;
   }
 
   const name = positionals[0];
   if (name === undefined) {
-    const rule = (await sameFolderKeys(config.rules, here))[0];
+    const { setup } = await load(ctx);
+    const rule = (await sameFolderKeys(setup.rules, here))[0];
     if (rule !== undefined) {
-      ctx.out(`${own(config.rules, rule)} (folder rule for ${rule})`);
+      ctx.out(`${setup.rules[rule]} (folder rule for ${rule})`);
       return 0;
     }
-    const res = await resolveProfile(ctx.cwd, { env: { ...ctx.env, AGENTENV_PROFILE: '' }, root: ctx.root, config });
+    const res = await resolveProfile(ctx.cwd, { env: { ...ctx.env, AGENTENV_PROFILE: '' }, root: ctx.root, setup });
     printWarnings(
       ctx,
       res.warnings.filter((w) => w.code !== 'label-mismatch'),
@@ -124,45 +108,18 @@ export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
     return 1;
   }
 
-  assertKnown(profileNames(config), name);
   if (values['no-file']) {
-    await dropSameFolder(config.rules, here);
-    for (const d of here) config.rules[d] = name;
-    await commit(ctx, config);
+    await commit(ctx, async (s) => {
+      assertKnown(s, name);
+      await dropSameFolder(s.rules, here);
+      for (const d of here) s.rules[d] = name;
+    });
     ctx.out(`Folder rule: ${ctx.cwd} and below use "${name}" (no file written).`);
     return 0;
   }
-  const reason = await protectedFolder(ctx, config, ctx.physicalCwd);
-  if (reason) {
-    throw new AgentenvError('protected-folder', `not writing ${file}: ${reason}`, {
-      exitCode: EXIT.usage,
-      hint: `agentenv never writes there; to pin it anyway, use: agentenv local --no-file ${name}`,
-    });
-  }
-  const st = await lstatOrUndefined(file);
-  if (st?.isDirectory()) {
-    const isRoot = (await realpathOrSelf(file)) === (await realpathOrSelf(ctx.root));
-    throw new AgentenvError(
-      'pin-is-dir',
-      isRoot
-        ? `${file} is agentenv's own folder, so this folder can't hold a pin file`
-        : `${file} is a folder (another tool uses those)`,
-      {
-        exitCode: EXIT.usage,
-        hint: `use: agentenv local --no-file ${name}${isRoot ? `, or: agentenv global ${name}` : ''}`,
-      },
-    );
-  }
-  if (st && !st.isFile()) {
-    throw new AgentenvError('pin-not-file', `${file} exists and is not a regular file; not touching it`, {
-      exitCode: EXIT.usage,
-    });
-  }
-  await writeFileAtomic(file, `${name}\n`, 0o644);
-  await dropSameFolder(config.trusted, here);
-  for (const d of here) config.trusted[d] = name;
-  await commit(ctx, config);
-  ctx.out(`Wrote ${file} ("${name}") and trusted it.`);
+  const pinned = await pinFolder(ctx.physicalCwd, name, { root: ctx.root, env: ctx.env, spellings: here });
+  await regenerate(ctx, pinned.setup);
+  ctx.out(`Wrote ${pinned.file} ("${name}") and approved it.`);
   await gitHint(ctx, ctx.physicalCwd, name);
   return 0;
 }
@@ -170,12 +127,10 @@ export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
 export async function cmdTrust(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(ctx, args, { unset: { type: 'boolean' } }, 1);
   const dir = path.resolve(ctx.physicalCwd, positionals[0] ?? '.');
-  const { config } = await load(ctx);
   const names = await spellings(ctx, dir);
   if (values.unset) {
-    const had = await dropSameFolder(config.trusted, names);
-    if (had) await commit(ctx, config);
-    ctx.out(had ? `No longer trusted: ${path.join(dir, PIN_FILE)}` : 'It was not trusted.');
+    const { value: had } = await commit(ctx, (s) => dropSameFolder(s.trusted, names));
+    ctx.out(had ? `No longer approved: ${path.join(dir, PIN_FILE)}` : 'It was not approved.');
     return 0;
   }
   const pin = await readPin(dir);
@@ -187,20 +142,21 @@ export async function cmdTrust(ctx: Ctx, args: string[]): Promise<number> {
   const text = (await readTextOrUndefined(pin.file)) ?? '';
   ctx.out(`${pin.file}:`);
   for (const line of text.replace(/\n$/, '').split('\n').slice(0, 20)) ctx.out(`  | ${sanitize(line)}`);
-  assertKnown(profileNames(config), pin.name);
-  await dropSameFolder(config.trusted, names);
-  for (const d of names) config.trusted[d] = pin.name;
-  await commit(ctx, config);
-  ctx.out(`Trusted: ${dir} and below use "${pin.name}".`);
+  await commit(ctx, async (s) => {
+    assertKnown(s, pin.name);
+    await dropSameFolder(s.trusted, names);
+    for (const d of names) s.trusted[d] = pin.name;
+  });
+  ctx.out(`Approved: ${dir} and below use "${pin.name}".`);
   return 0;
 }
 
 export async function cmdLabel(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(ctx, args, { unset: { type: 'boolean' } }, 2);
-  const { config } = await load(ctx);
   const [dirArg, label] = positionals;
   if (dirArg === undefined) {
-    const entries = Object.entries(config.labels).sort();
+    const { setup } = await load(ctx);
+    const entries = Object.entries(setup.labels).sort();
     if (!entries.length) ctx.out('No folder labels. Example: agentenv label ~/Code/work work');
     for (const [d, l] of entries) ctx.out(`${l}  ${d}`);
     return 0;
@@ -208,8 +164,7 @@ export async function cmdLabel(ctx: Ctx, args: string[]): Promise<number> {
   const dir = path.resolve(ctx.physicalCwd, dirArg);
   const names = await spellings(ctx, dir);
   if (values.unset) {
-    await dropSameFolder(config.labels, names);
-    await commit(ctx, config);
+    await commit(ctx, (s) => dropSameFolder(s.labels, names));
     ctx.out(`Removed the label on ${dir}.`);
     return 0;
   }
@@ -217,43 +172,56 @@ export async function cmdLabel(ctx: Ctx, args: string[]): Promise<number> {
   assertLabel(label);
   const st = await fs.stat(dir).catch(() => undefined);
   if (!st?.isDirectory()) throw usage(`${dir} is not a folder`, ctx.command);
-  await dropSameFolder(config.labels, names);
-  for (const d of names) config.labels[d] = label;
-  await commit(ctx, config);
-  ctx.out(`Marked ${dir} and below as ${label}.`);
-  const mismatched = profileNames(config).filter((n) => {
-    const l = config.profiles[n]?.label;
-    return l !== undefined && l !== label;
+  const { setup } = await commit(ctx, async (s) => {
+    await dropSameFolder(s.labels, names);
+    for (const d of names) s.labels[d] = label;
   });
+  ctx.out(`Marked ${dir} and below as ${label}.`);
+  const mismatched = Object.values(setup.profiles)
+    .filter((e) => e.label !== undefined && e.label !== label)
+    .map((e) => e.name);
   if (mismatched.length) ctx.out(`Using ${mismatched.map((n) => `"${n}"`).join(', ')} there will print a warning.`);
   return 0;
 }
 
 /**
- * `agentenv shell` without the hook: prints the line to eval. POSIX syntax by default (it also
- * works in fish for setting); --fish prints fish syntax. $SHELL is your login shell, not
- * necessarily the one running, so it isn't used to guess.
+ * `agentenv shell` without the hook: prints the line to eval. POSIX syntax by default; --fish prints fish syntax.
+ * `shell -` goes back to the profile before (AGENTENV_PROFILE_OLD).
  */
 export async function cmdShell(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(ctx, args, { unset: { type: 'boolean' }, fish: { type: 'boolean' } }, 1);
   const fish = values.fish === true;
+  const cur = ctx.env.AGENTENV_PROFILE ?? '';
+  const setOld = fish ? `set -gx AGENTENV_PROFILE_OLD ${shq(cur)}` : `export AGENTENV_PROFILE_OLD=${shq(cur)}`;
   if (values.unset) {
+    ctx.out(setOld);
     ctx.out(fish ? 'set -e AGENTENV_PROFILE' : 'unset AGENTENV_PROFILE');
     hookNote(ctx, 'agentenv shell --unset', fish);
     return 0;
   }
   const name = positionals[0];
   if (name === undefined) {
-    const v = ctx.env.AGENTENV_PROFILE;
-    if (v) {
-      ctx.out(v);
+    if (cur) {
+      ctx.out(cur);
       return 0;
     }
     ctx.err('agentenv: no shell profile set (use: agentenv shell <name>)');
     return 1;
   }
-  const { config } = await load(ctx);
-  assertKnown(profileNames(config), name);
+  if (name === '-') {
+    const old = ctx.env.AGENTENV_PROFILE_OLD;
+    if (old === undefined) {
+      ctx.err('agentenv: no previous shell profile to go back to');
+      return 1;
+    }
+    ctx.out(setOld);
+    if (old === '') ctx.out(fish ? 'set -e AGENTENV_PROFILE' : 'unset AGENTENV_PROFILE');
+    else ctx.out(fish ? `set -gx AGENTENV_PROFILE ${old}` : `export AGENTENV_PROFILE=${old}`);
+    hookNote(ctx, 'agentenv shell -', fish);
+    return 0;
+  }
+  assertKnown((await load(ctx)).setup, name);
+  ctx.out(setOld);
   ctx.out(fish ? `set -gx AGENTENV_PROFILE ${name}` : `export AGENTENV_PROFILE=${name}`);
   hookNote(ctx, `agentenv shell ${name}`, fish);
   return 0;
@@ -267,21 +235,119 @@ function hookNote(ctx: Ctx, cmd: string, fish: boolean): void {
   );
 }
 
+/** The decision here, with its debug lines. */
+async function here(ctx: Ctx): Promise<{ res: Resolution; exists: boolean }> {
+  const { setup, exists } = await load(ctx);
+  const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup });
+  debug(ctx, `${describeSource(res.source)}: "${res.profile}"`);
+  printWarnings(ctx, res.warnings);
+  await staleNote(ctx, setup, exists);
+  return { res, exists };
+}
+
 export async function cmdCurrent(ctx: Ctx, args: string[]): Promise<number> {
   parse(ctx, args, {});
-  const { config, exists } = await load(ctx);
-  const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, config });
-  printWarnings(ctx, res.warnings);
-  await staleNote(ctx, config, exists);
+  const { setup } = await load(ctx);
+  const { res } = await here(ctx);
   ctx.out(`${res.profile} (${describeSource(res.source)})`);
   const roots = [ctx.root, await realRoot(ctx.root)];
   if (res.source.kind !== 'env' || res.profile === SYSTEM) {
     for (const id of TOOL_IDS) {
-      if (config.settings.respectHandSetEnv && isHandSet(config, id, ctx.env, { roots })) {
+      if (setup.settings.respectHandSetEnv && isHandSet(setup, id, ctx.env, { roots })) {
         const v = TOOLS[id].homeVar;
         ctx.out(`${TOOLS[id].bin}: uses the hand-set ${v}=${ctx.env[v] ?? ''} instead`);
+        continue;
       }
+      const forTool = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, tool: id });
+      if (forTool.profile !== res.profile)
+        ctx.err(
+          `agentenv: ${TOOLS[id].bin} uses "${forTool.profile}" here (${describeSource(forTool.source)}): "${res.profile}" has no ${TOOLS[id].bin} folder`,
+        );
     }
   }
   return res.known ? 0 : EXIT.unknownProfile;
+}
+
+/** rbenv's version-name: the profile here, name only; an unknown one stops (exit 64) with where it was set. */
+export async function cmdProfileName(ctx: Ctx, args: string[]): Promise<number> {
+  parse(ctx, args, {});
+  const { res } = await here(ctx);
+  if (!res.known) {
+    ctx.err(`agentenv: profile "${res.profile}" is not set up (${describeSource(res.source)})`);
+    return EXIT.unknownProfile;
+  }
+  ctx.out(res.profile);
+  return 0;
+}
+
+/** rbenv's version-origin: what set the profile here. */
+export async function cmdProfileOrigin(ctx: Ctx, args: string[]): Promise<number> {
+  parse(ctx, args, {});
+  const { res } = await here(ctx);
+  const s = res.source;
+  ctx.out(
+    s.kind === 'env'
+      ? 'AGENTENV_PROFILE environment variable'
+      : s.kind === 'pin'
+        ? s.file
+        : s.kind === 'rule'
+          ? `folder rule for ${s.folder}`
+          : s.kind === 'global'
+            ? (s.file ?? path.join(ctx.root, 'profile'))
+            : s.kind === 'hand-set'
+              ? `${s.variable} environment variable`
+              : path.join(ctx.root, 'profile'),
+  );
+  return 0;
+}
+
+/** rbenv's version-file: the nearest .agentenv walking up (an approved one or not), else the global profile file. */
+export async function cmdProfileFile(ctx: Ctx, args: string[]): Promise<number> {
+  const { positionals } = parse(ctx, args, {}, 1);
+  const start =
+    positionals[0] !== undefined ? path.resolve(ctx.physicalCwd, positionals[0]) : await startDir(ctx.cwd, ctx.env);
+  for (const d of ancestors(start)) {
+    const pin = await readPin(d);
+    if (pin.kind === 'ok' || pin.kind === 'invalid') {
+      ctx.out(path.join(d, PIN_FILE));
+      return 0;
+    }
+  }
+  if (positionals[0] !== undefined) return 1;
+  ctx.out(path.join(ctx.root, 'profile'));
+  return 0;
+}
+
+/** rbenv's version-file-read: the profile name a file holds. */
+export async function cmdProfileFileRead(ctx: Ctx, args: string[]): Promise<number> {
+  const { positionals } = parse(ctx, args, {}, 1);
+  const f = positionals[0];
+  if (!f) throw usage('give the file', ctx.command);
+  const text = await readTextOrUndefined(path.resolve(ctx.physicalCwd, f));
+  if (text === undefined) return 1;
+  const parsed = parsePin(text);
+  if ('error' in parsed) {
+    ctx.err(`agentenv: ${f}: ${parsed.error}`);
+    return 1;
+  }
+  ctx.out(parsed.name);
+  return 0;
+}
+
+/**
+ * rbenv's version-file-write: writes a file naming a profile (refuses an unknown one). It isn't approved: for a
+ * folder's own `.agentenv`, use `agentenv local`.
+ */
+export async function cmdProfileFileWrite(ctx: Ctx, args: string[]): Promise<number> {
+  const { positionals } = parse(ctx, args, {}, 2);
+  const [f, name] = positionals;
+  if (!f || !name) throw usage('give the file and the profile', ctx.command);
+  assertKnown((await load(ctx)).setup, name);
+  const file = path.resolve(ctx.physicalCwd, f);
+  const st = await lstatOrUndefined(file);
+  if (st && !st.isFile()) throw usage(`${file} is not a regular file`, ctx.command);
+  await writeFileAtomic(file, `${name}\n`, st ? st.mode & 0o777 : 0o644);
+  if (path.basename(file) === PIN_FILE)
+    ctx.err(`agentenv: ${file} isn't approved yet; to approve it: agentenv trust ${shq(path.dirname(file))}`);
+  return 0;
 }

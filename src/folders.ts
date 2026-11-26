@@ -1,8 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { realpathOrSelf } from './fsutil.js';
-import { ancestors } from './paths.js';
+import { realpathOrSelf } from './fsutil.ts';
+import { ancestors } from './paths.ts';
 
 /**
  * Folder matching shared by the CLI and the generated shell code. A folder in config.json (a pin's

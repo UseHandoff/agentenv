@@ -3,12 +3,14 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { diffFingerprints, fingerprint, POSIX, sandbox, type Sandbox } from './helpers/sandbox.js';
+import { diffFingerprints, fingerprint, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 /**
  * The promise: agentenv never writes to ~/.claude, ~/.claude.json, ~/.codex, shell startup files,
  * or a project's .claude/, CLAUDE.md, AGENTS.md. It writes only in its own root and, through
- * `local`, a .agentenv file. This runs the whole CLI flow against decoys and fingerprints HOME.
+ * `local`, a .agentenv file. This runs the whole CLI flow against decoys and fingerprints HOME:
+ * starting from an old config.json setup (moved to folders at the first change), with link, migrate,
+ * rename and remove. No $SHELL is set, so `init` writes no startup file (it only says the line).
  */
 let sb: Sandbox;
 let project: string;
@@ -46,6 +48,16 @@ beforeAll(async () => {
   // A cloned repo that ships its own .agentenv.
   cloned = await sb.mkdir('home/Code/cloned');
   await sb.write('home/Code/cloned/.agentenv', 'work\n');
+  // Folders to link, and an old-format setup naming one of them.
+  await sb.write('home/.claude-side/settings.json', '{}\n');
+  await sb.write('home/.claude-legacy/settings.json', '{}\n');
+  await sb.write(
+    'home/.agentenv/config.json',
+    JSON.stringify({
+      version: 1,
+      profiles: { legacy: { adopted: true, tools: { claude: { dir: path.join(sb.home, '.claude-legacy') } } } },
+    }),
+  );
 });
 afterAll(() => sb.cleanup());
 
@@ -58,7 +70,17 @@ describe('no footprint', () => {
     const env = { ANTHROPIC_API_KEY: 'sk-ant-decoy', OPENAI_API_KEY: 'sk-openai-decoy' };
     const steps: Array<{ args: string[]; cwd?: string; codes?: number[]; posix?: boolean }> = [
       { args: ['init'] },
+      { args: ['migrate', '--dry-run'] },
       { args: ['add', 'work', '--label', 'work', '--copy-from', 'system'] },
+      { args: ['migrate'] },
+      { args: ['link', 'side', '--claude', path.join(sb.home, '.claude-side')] },
+      { args: ['profiles', '--json'] },
+      { args: ['prefix', 'side', '--tool', 'claude'] },
+      { args: ['whence', 'claude'] },
+      { args: ['init', '--print'] },
+      { args: ['rename', 'side', 'side2'] },
+      { args: ['remove', 'side2'] },
+      { args: ['exec', '--profile', 'legacy', '--', 'claude', 'hi'], cwd: project, posix: true },
       { args: ['add', 'personal', '--label', 'personal'] },
       { args: ['adopt', 'old', '--claude', path.join(sb.home, '.claude-work'), '--check'] },
       { args: ['global', 'personal'] },

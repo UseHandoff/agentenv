@@ -4,7 +4,7 @@ import os from 'node:os';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { AgentenvError, EXIT } from './errors.js';
+import { AgentenvError, EXIT } from './errors.ts';
 
 const MAGIC = [
   [0x7f, 0x45, 0x4c, 0x46], // ELF

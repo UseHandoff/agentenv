@@ -2,8 +2,8 @@ import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { AgentenvError, EXIT } from './errors.js';
-import type { Env } from './types.js';
+import { AgentenvError, EXIT } from './errors.ts';
+import type { Env } from './types.ts';
 
 /** Profile names and labels: safe in file names, shell code and case patterns. */
 export const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;

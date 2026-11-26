@@ -2,11 +2,11 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { keysAt, type FolderKey } from './folders.js';
-import { realpathOrSelf } from './fsutil.js';
-import { SHIM_MARKER } from './gen/shim.js';
-import { ancestors, isInside } from './paths.js';
-import type { Env } from './types.js';
+import { keysAt, type FolderKey } from './folders.ts';
+import { realpathOrSelf } from './fsutil.ts';
+import { SHIM_MARKER } from './gen/shim.ts';
+import { ancestors, isInside } from './paths.ts';
+import type { Env } from './types.ts';
 
 /** PATH entries, skipping empty, "." and relative ones. */
 export function pathEntries(pathValue: string | undefined): string[] {

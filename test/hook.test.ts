@@ -3,7 +3,9 @@ import path from 'node:path';
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { CLI, fakeOutput, POSIX, sandbox, type Sandbox } from './helpers/sandbox.js';
+import { loadSetup } from '../src/setup.ts';
+
+import { CLI, fakeOutput, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 let acme: string;
@@ -36,7 +38,7 @@ beforeAll(async () => {
     expect(r.code, r.stderr).toBe(0);
   }
   expect((await sb.run(['local', 'work'], { cwd: acme })).code).toBe(0);
-  const cfg = JSON.parse(await fs.readFile(path.join(sb.root, 'config.json'), 'utf8'));
+  const cfg = JSON.parse(JSON.stringify(await loadSetup({ root: sb.root })));
   work = { claude: cfg.profiles.work.tools.claude.dir, codex: cfg.profiles.work.tools.codex.dir };
   personal = cfg.profiles.personal.tools.claude.dir;
 });
@@ -212,7 +214,7 @@ for (const [name, shellPath, prompt] of [
       expect((await s.run(['local', 'work'], { cwd: dirs.acme })).code).toBe(0);
       await fs.writeFile(path.join(dirs.noted, '.agentenv'), '# our client account\nwork\n');
       expect((await s.run(['trust'], { cwd: dirs.noted })).code).toBe(0);
-      const cfg = JSON.parse(await fs.readFile(path.join(s.root, 'config.json'), 'utf8'));
+      const cfg = JSON.parse(JSON.stringify(await loadSetup({ root: s.root })));
       folders = { work: cfg.profiles.work.tools.claude.dir, personal: cfg.profiles.personal.tools.claude.dir };
     });
     afterEach(() => s?.cleanup());
@@ -247,7 +249,7 @@ for (const [name, shellPath, prompt] of [
       const tool = fakeOutput(r.stdout);
       expect(tool.env.CLAUDE_CONFIG_DIR).toBe(folders.personal);
       expect(tool.env).not.toHaveProperty('ANTHROPIC_API_KEY');
-      expect(r.stderr).toContain('agentenv: personal (agentenv global)');
+      expect(r.stderr).toContain(`agentenv: personal (${s.root}/profile)`);
     });
 
     it('remove: values the hook exported for a removed profile are not treated as hand-set', async () => {
@@ -276,11 +278,11 @@ for (const [name, shellPath, prompt] of [
     });
 
     it('a folder whose profile is unknown unsets what the hook exported', async () => {
-      // The pin has a comment, so rename leaves it alone: it names a profile that no longer exists.
+      // The pin has a comment, so rename leaves it alone; with --no-alias the old name no longer exists.
       const r = await run([
         src(),
         go(dirs.acme),
-        'agentenv rename work job >/dev/null',
+        'agentenv rename work job --no-alias >/dev/null',
         go(dirs.noted),
         show('A'),
         'export CLAUDE_CONFIG_DIR=/hand/set',

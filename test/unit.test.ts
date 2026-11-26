@@ -3,19 +3,20 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { emptyConfig, parseConfig, serializeConfig, type Config } from '../src/config.js';
-import { compareVersions } from '../src/doctor.js';
-import { planEnv } from '../src/env.js';
-import { casePattern, walkKey, wrapWords } from '../src/gen/quote.js';
-import { keychainAccount, keychainNames } from '../src/keychain.js';
-import { assertProfileName, checkAdoptedPath, isShellSafePath, isValidName } from '../src/paths.js';
-import { parsePin } from '../src/pin.js';
-import { cleanClaudeSettings, renameProfile, settingsCredentialFindings } from '../src/profiles.js';
-import { parseClaudeAuthJson, parseCodexLoginText } from '../src/status.js';
-import { ACCOUNT_SELECTOR_ENV, CREDENTIAL_ENV, FLAGGED_ENV, TOOLS } from '../src/tools.js';
-import { VERSION } from '../src/version.js';
-import { REVIEWED } from './helpers/reviewed-env.js';
-import { POSIX, REPO } from './helpers/sandbox.js';
+import { emptyConfig, parseConfig, serializeConfig, type Config } from '../src/legacy.ts';
+import { setupFromConfig, type Setup } from '../src/setup-model.ts';
+import { compareVersions } from '../src/version.ts';
+import { planEnv } from '../src/env.ts';
+import { casePattern, walkKey, wrapWords } from '../src/gen/quote.ts';
+import { keychainAccount, keychainNames } from '../src/keychain.ts';
+import { assertProfileName, checkAdoptedPath, isShellSafePath, isValidName } from '../src/paths.ts';
+import { parsePin } from '../src/pin.ts';
+import { cleanClaudeSettings, settingsCredentialFindings } from '../src/profiles.ts';
+import { parseClaudeAuthJson, parseCodexLoginText } from '../src/status.ts';
+import { ACCOUNT_SELECTOR_ENV, CREDENTIAL_ENV, FLAGGED_ENV, TOOLS } from '../src/tools.ts';
+import { VERSION } from '../src/version.ts';
+import { REVIEWED } from './helpers/reviewed-env.ts';
+import { POSIX, REPO } from './helpers/sandbox.ts';
 
 const ROOT = '/r/.agentenv';
 
@@ -31,6 +32,11 @@ function config(): Config {
   };
   c.profiles.iso = { tools: { claude: { dir: `${ROOT}/profiles/iso/claude`, isolateConsoleProfiles: true } } };
   return c;
+}
+
+/** The same profiles as a Setup (what the folder layout reads), for planEnv. */
+function setup(c: Config = config()): Setup {
+  return setupFromConfig(c, ROOT, ROOT);
 }
 
 describe('names', () => {
@@ -126,7 +132,7 @@ describe('keychainNames', () => {
   });
 });
 
-describe('config', () => {
+describe('an old config.json (read-only)', () => {
   it('round-trips', () => {
     const c = config();
     c.global = 'work';
@@ -137,7 +143,8 @@ describe('config', () => {
   });
   it('rejects bad input with the file name', () => {
     expect(() => parseConfig('{', 'x.json')).toThrow(/x\.json: not valid JSON/);
-    expect(() => parseConfig('{"version":2}')).toThrow(/unsupported "version"/);
+    expect(() => parseConfig('{"version":2}')).toThrow(/made by a newer agentenv/); // the folder layout's stub
+    expect(() => parseConfig('{"version":"1"}')).toThrow(/unsupported "version"/);
     expect(() => parseConfig('{"version":1,"profiles":{"system":{"tools":{}}}}')).toThrow(/invalid profile name/);
     expect(() => parseConfig('{"version":1,"profiles":{"a":{"tools":{"gemini":{"dir":"/x"}}}}}')).toThrow(
       /unknown tool/,
@@ -169,7 +176,7 @@ describe('planEnv', () => {
   };
 
   it('sets the folder, removes (never blanks) credentials, keeps the rest', () => {
-    const plan = planEnv(config(), 'work', 'claude', base, { root: ROOT });
+    const plan = planEnv(setup(), 'work', 'claude', base, { root: ROOT });
     expect(plan.set).toEqual({ CLAUDE_CONFIG_DIR: `${ROOT}/profiles/work/claude`, AGENTENV_PROFILE: 'work' });
     expect(plan.env.CLAUDE_CONFIG_DIR).toBe(`${ROOT}/profiles/work/claude`);
     for (const k of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_SECURESTORAGE_CONFIG_DIR']) {
@@ -183,14 +190,14 @@ describe('planEnv', () => {
   });
 
   it('removes the Codex strip list and CODEX_SQLITE_HOME', () => {
-    const plan = planEnv(config(), 'work', ['codex'], base, { root: ROOT });
+    const plan = planEnv(setup(), 'work', ['codex'], base, { root: ROOT });
     expect(plan.env.CODEX_HOME).toBe(`${ROOT}/profiles/work/codex`);
     expect(plan.env).not.toHaveProperty('OPENAI_API_KEY');
     expect(plan.env).not.toHaveProperty('CODEX_SQLITE_HOME');
   });
 
   it('keepEnv and auth "api-key" let named variables through; account selectors are always removed', () => {
-    const c = planEnv(config(), 'keys', ['claude', 'codex'], base, { root: ROOT });
+    const c = planEnv(setup(), 'keys', ['claude', 'codex'], base, { root: ROOT });
     expect(c.env.ANTHROPIC_API_KEY).toBe('sk-secret');
     expect(c.env.OPENAI_API_KEY).toBe('sk-openai');
     expect(c.kept.sort()).toEqual(['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENAI_API_KEY']);
@@ -199,31 +206,43 @@ describe('planEnv', () => {
   });
 
   it('sets ANTHROPIC_CONFIG_DIR only when isolateConsoleProfiles is on', () => {
-    expect(planEnv(config(), 'iso', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR).toBe(
+    expect(planEnv(setup(), 'iso', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR).toBe(
       path.join(ROOT, 'profiles', 'iso', 'anthropic'),
     );
-    expect(planEnv(config(), 'work', 'claude', {}, { root: ROOT }).set).not.toHaveProperty('ANTHROPIC_CONFIG_DIR');
+    expect(planEnv(setup(), 'work', 'claude', {}, { root: ROOT }).set).not.toHaveProperty('ANTHROPIC_CONFIG_DIR');
   });
 
   it('system removes only what agentenv exported, and keeps what you set by hand', () => {
     const hooked = { ...base, CLAUDE_CONFIG_DIR: `${ROOT}/profiles/work/claude`, AGENTENV_ACTIVE: 'work' };
-    const plan = planEnv(config(), 'system', ['claude', 'codex'], hooked, { root: ROOT });
+    const plan = planEnv(setup(), 'system', ['claude', 'codex'], hooked, { root: ROOT });
     expect(plan.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
     expect(plan.env.ANTHROPIC_API_KEY).toBe('sk-secret');
     expect(plan.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe('/x');
     expect(plan.set).toEqual({ AGENTENV_PROFILE: 'system' });
-    const hand = planEnv(config(), 'system', [], { ...base, CLAUDE_CONFIG_DIR: '/u/.claude-old' }, { root: ROOT });
+    const hand = planEnv(setup(), 'system', [], { ...base, CLAUDE_CONFIG_DIR: '/u/.claude-old' }, { root: ROOT });
     expect(hand.env.CLAUDE_CONFIG_DIR).toBe('/u/.claude-old');
   });
 
+  it('announceProfile: false leaves agentenv’s own state out, for apps that keep profiles in their own root', () => {
+    const inherited = { ...base, AGENTENV_PROFILE: 'personal', AGENTENV_ACTIVE: 'personal' };
+    const plan = planEnv(setup(), 'work', 'claude', inherited, { root: ROOT, announceProfile: false });
+    expect(plan.set).toEqual({ CLAUDE_CONFIG_DIR: `${ROOT}/profiles/work/claude` });
+    expect(plan.env).not.toHaveProperty('AGENTENV_PROFILE');
+    expect(plan.env).not.toHaveProperty('AGENTENV_ACTIVE');
+    expect(plan.unset).toEqual(expect.arrayContaining(['AGENTENV_PROFILE', 'AGENTENV_ACTIVE']));
+    expect(plan.env).not.toHaveProperty('ANTHROPIC_API_KEY'); // everything else as before
+    // The default still announces it.
+    expect(planEnv(setup(), 'work', 'claude', inherited, { root: ROOT }).env.AGENTENV_PROFILE).toBe('work');
+  });
+
   it('fails loudly for unknown profiles and missing tools', () => {
-    expect(() => planEnv(config(), 'nope', 'claude', {}, { root: ROOT })).toThrow(/unknown profile "nope"/);
-    expect(() => planEnv(config(), 'iso', 'codex', {}, { root: ROOT })).toThrow(/has no codex folder/);
+    expect(() => planEnv(setup(), 'nope', 'claude', {}, { root: ROOT })).toThrow(/unknown profile "nope"/);
+    expect(() => planEnv(setup(), 'iso', 'codex', {}, { root: ROOT })).toThrow(/has no codex folder/);
   });
 });
 
 describe('tool data', () => {
-  it('exports the shared lists Handoff imports', () => {
+  it('exports the shared lists apps import', () => {
     expect(CREDENTIAL_ENV.claude).toContain('ANTHROPIC_API_KEY');
     expect(CREDENTIAL_ENV.codex).toContain('CODEX_API_KEY');
     expect(ACCOUNT_SELECTOR_ENV).toContain('CLAUDE_SECURESTORAGE_CONFIG_DIR');
@@ -294,19 +313,18 @@ describe('parsers', () => {
   });
 });
 
-describe('rename', () => {
-  it('keeps the console folder of an opted-in adopted profile where it was', () => {
+describe('Console folders', () => {
+  it("an old setup's Console folder reads where it was: stored, next to a created folder, or derived", () => {
     const c = config();
     c.profiles.mine = { adopted: true, tools: { claude: { dir: '/u/.claude-mine', isolateConsoleProfiles: true } } };
-    const before = planEnv(c, 'mine', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR;
-    expect(before).toBe(path.join(ROOT, 'profiles', 'mine', 'anthropic'));
-    renameProfile(c, 'mine', 'yours', { realRoot: ROOT });
-    expect(planEnv(c, 'yours', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR).toBe(before);
-    // Created profiles keep theirs next to the tool folder, whatever the name.
-    renameProfile(c, 'iso', 'iso2', { realRoot: ROOT });
-    expect(planEnv(c, 'iso2', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR).toBe(
-      path.join(ROOT, 'profiles', 'iso', 'anthropic'),
+    expect(planEnv(setup(c), 'mine', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR).toBe(
+      path.join(ROOT, 'profiles', 'mine', 'anthropic'),
     );
+    c.profiles.kept = {
+      adopted: true,
+      tools: { claude: { dir: '/u/.claude-k', isolateConsoleProfiles: true, consoleDir: '/u/.anthropic-k' } },
+    };
+    expect(planEnv(setup(c), 'kept', 'claude', {}, { root: ROOT }).set.ANTHROPIC_CONFIG_DIR).toBe('/u/.anthropic-k');
   });
 });
 

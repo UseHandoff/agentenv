@@ -3,7 +3,9 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { fakeOutput, POSIX, sandbox, writeFakeTool, type Sandbox } from './helpers/sandbox.js';
+import { loadSetup } from '../src/setup.ts';
+
+import { fakeOutput, POSIX, sandbox, writeFakeTool, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 let acme: string;
@@ -32,7 +34,7 @@ beforeAll(async () => {
   await cli(['global', 'personal']);
   await cli(['local', 'work'], acme);
   await cli(['local', '--no-file', 'work'], client);
-  const cfg = JSON.parse(await fs.readFile(path.join(sb.root, 'config.json'), 'utf8'));
+  const cfg = JSON.parse(JSON.stringify(await loadSetup({ root: sb.root })));
   workClaude = cfg.profiles.work.tools.claude.dir;
   personalClaude = cfg.profiles.personal.tools.claude.dir;
 });
@@ -184,13 +186,17 @@ for (const shell of SHELLS) {
       expect(o.env).not.toHaveProperty('CLAUDE_CONFIG_DIR');
     });
 
-    it('fail loudly: unknown profile 64, profile without the tool 65', async () => {
+    it('fail loudly on an unknown profile (64, with where it was set); a profile without the tool lets it go on', async () => {
       const unknown = await run('claude', deep, { AGENTENV_PROFILE: 'nope' });
       expect(unknown.code).toBe(64);
-      expect(unknown.stderr).toMatch(/unknown profile "nope"/);
+      expect(unknown.stderr).toMatch(/unknown profile "nope" \(set by AGENTENV_PROFILE/);
+      // The global profile "personal" has no codex folder: codex goes on to the next source (system), and
+      // AGENTENV_PROFILE keeps the first choice, so a nested claude stays on "personal".
       const noTool = await run('codex', plain);
-      expect(noTool.code).toBe(65);
-      expect(noTool.stderr).toMatch(/profile "personal" has no codex folder/);
+      expect(noTool.code).toBe(0);
+      const out = fakeOutput(noTool.stdout);
+      expect(out.env).not.toHaveProperty('CODEX_HOME');
+      expect(out.env.AGENTENV_PROFILE).toBe('personal');
     });
   });
 }
@@ -204,7 +210,7 @@ describe.skipIf(!POSIX)('shim edge cases (/bin/sh)', () => {
     await fs.writeFile(path.join(repo, '.agentenv'), 'work\n');
     const r = await run('claude', repo);
     expect(fakeOutput(r.stdout).env.AGENTENV_PROFILE).toBe('personal');
-    expect(r.stderr).toBe(`agentenv: ignoring untrusted ${repo}/.agentenv (run: agentenv trust ${repo})\n`);
+    expect(r.stderr).toBe(`agentenv: ignoring ${repo}/.agentenv until you approve it: agentenv trust ${repo}\n`);
 
     const other = await sb.mkdir('home/Code/other-tool/.agentenv/marketplace');
     const r2 = await run('claude', path.dirname(other));
@@ -241,18 +247,16 @@ describe.skipIf(!POSIX)('shim edge cases (/bin/sh)', () => {
     expect(r.code).toBe(0);
     expect(r.stderr).toBe(`agentenv: warning: profile "work" (work) in a folder marked personal: ${side}\n`);
 
-    const cfgFile = path.join(sb.root, 'config.json');
-    const cfg = JSON.parse(await fs.readFile(cfgFile, 'utf8'));
-    cfg.settings.labelMismatch = 'block';
-    await fs.writeFile(cfgFile, JSON.stringify(cfg));
+    const setting = path.join(sb.root, 'settings', 'label-mismatch');
+    await fs.mkdir(path.dirname(setting), { recursive: true });
+    await fs.writeFile(setting, 'block\n');
     await cli(['rehash']);
     r = await run('claude', side);
     expect(r.code).toBe(77);
     expect(r.stdout).toBe('');
     r = await run('claude', side, { AGENTENV_ALLOW_MISMATCH: '1' });
     expect(r.code).toBe(0);
-    cfg.settings.labelMismatch = 'warn';
-    await fs.writeFile(cfgFile, JSON.stringify(cfg));
+    await fs.rm(setting);
     await cli(['label', side, '--unset']);
   });
 
