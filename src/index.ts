@@ -21,6 +21,7 @@ export {
   loadSetup,
   migrate,
   namedBy,
+  profileFor,
   removeProfile,
   removeShellInit,
   renameProfile,

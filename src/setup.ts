@@ -53,6 +53,15 @@ export function listProfiles(s: Setup, o: { skipAliases?: boolean } = {}): Profi
     .filter((e): e is ProfileEntry => e !== undefined && !(o.skipAliases === true && e.aliasOf !== undefined));
 }
 
+/**
+ * The profile a name runs as: itself, or the one its other name stands for (an alias, one step, as every command
+ * reads it). Undefined for a name that isn't in your setup. An alias that stands for nothing reads as a broken entry
+ * of its own name, as it does everywhere else.
+ */
+export function profileFor(s: Setup, name: string): ProfileEntry | undefined {
+  return entryFor(s, name);
+}
+
 /** The folder a tool gets in a profile (an alias: its profile's), exactly as the tool's variable gets it. */
 export function toolFolder(s: Setup, profile: string, tool: ToolId): ToolFolder | undefined {
   return entryFor(s, profile)?.tools[tool];
