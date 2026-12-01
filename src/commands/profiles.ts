@@ -62,7 +62,7 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
     }
   }
 
-  await regenerate(ctx, change.setup);
+  await regenerate(ctx);
   ctx.out(`${before ? 'Updated' : 'Created'} profile "${name}"${p?.label ? ` (label: ${p.label})` : ''}:`);
   for (const line of table(
     TOOL_IDS.filter((id) => p?.tools[id]).map((id) => {
@@ -105,7 +105,7 @@ export async function cmdLink(ctx: Ctx, args: string[]): Promise<number> {
     ...(values.label !== undefined ? { label: values.label } : {}),
   });
   printWarnings(ctx, change.warnings);
-  await regenerate(ctx, change.setup);
+  await regenerate(ctx);
   ctx.out(
     `Linked into profile "${name}". The folders stay where they are: agentenv moved, copied and wrote nothing in them.`,
   );
@@ -136,7 +136,7 @@ export async function cmdRemove(ctx: Ctx, args: string[]): Promise<number> {
   const name = positionals[0];
   if (!name) throw usage('give the profile to remove', ctx.command);
   const res = await removeProfile(name, { root: ctx.root, env: ctx.env });
-  await regenerate(ctx, res.setup);
+  await regenerate(ctx);
   ctx.out(`Removed profile "${name}". Nothing of yours was deleted.`);
   if (res.wasGlobal) ctx.out('It was the global profile; the global profile is now "system" (your normal setup).');
   if (res.removedRules.length) ctx.out(`Folder rules removed: ${res.removedRules.join(', ')}`);
@@ -182,7 +182,7 @@ export async function cmdRename(ctx: Ctx, args: string[]): Promise<number> {
     env: ctx.env,
     ...(values['no-alias'] ? { alias: false } : {}),
   });
-  await regenerate(ctx, res.setup);
+  await regenerate(ctx);
   ctx.out(`Renamed profile "${from}" to "${to}". Its folders stay where they are.`);
   if (!values['no-alias']) ctx.out(`"${from}" keeps working as another name for "${to}".`);
   for (const f of res.rewritten) ctx.out(`  updated ${f}`);

@@ -186,6 +186,15 @@ export function generateShim(m: ShellModel, tool: ToolId, real: string | undefin
     L.push(`[ -n "\${${mv.name}-}" ] || unset ${mv.name}`);
   }
   L.push('p=${AGENTENV_PROFILE-}', "s='AGENTENV_PROFILE'", 'p0=');
+  // First: a profile with no folder for this tool doesn't decide it, so a hand-set folder comes next.
+  const silent = silentFor(m, tool);
+  if (silent.length) {
+    L.push('case $p in');
+    L.push(`  ${silent.map(shq).join('|')})`);
+    L.push(`    ${dbg(`"%s" (set by AGENTENV_PROFILE) has no ${t.bin} folder; going on`, '"$p"')}`);
+    L.push('    p0=$p', '    p= ;;');
+    L.push('esac');
+  }
   if (m.respectHandSet) {
     // A folder variable set by hand is used as-is, unless a profile was picked explicitly.
     // `system` means "as if agentenv weren't installed", so a hand-set value wins over it too.
@@ -200,14 +209,6 @@ export function generateShim(m: ShellModel, tool: ToolId, real: string | undefin
     L.push('        exec "$real" "$@"');
     L.push('      fi ;;');
     L.push('  esac', 'fi');
-  }
-  const silent = silentFor(m, tool);
-  if (silent.length) {
-    L.push('case $p in');
-    L.push(`  ${silent.map(shq).join('|')})`);
-    L.push(`    ${dbg(`"%s" (set by AGENTENV_PROFILE) has no ${t.bin} folder; going on`, '"$p"')}`);
-    L.push('    p0=$p', '    p= ;;');
-    L.push('esac');
   }
   const label = hasLabelCheck(m);
   L.push(label ? 'if :; then' : 'if [ -z "$p" ]; then');
@@ -249,6 +250,12 @@ export function generateShim(m: ShellModel, tool: ToolId, real: string | undefin
     L.push('fi');
   }
 
+  // An opt-in variable's value that agentenv exported (for another profile) is cleared; one set by hand stays.
+  const clearOwn = (name: string) => {
+    const vals = [...new Set(m.systemClears[name] ?? [])].map(shq);
+    const pats = [...vals, ...m.ownedPrefixes.map((x) => `${shq(x)}*`)];
+    return `    case "\${${name}-}" in ${pats.join('|')}) unset ${name} ;; esac`;
+  };
   L.push('case $p in');
   for (const p of m.profiles) {
     const set = p.set[tool];
@@ -268,17 +275,14 @@ export function generateShim(m: ShellModel, tool: ToolId, real: string | undefin
     L.push(`      printf '%s\\n' ${shq(`agentenv: profile folder missing: ${dir} (run: agentenv doctor)`)} >&2`);
     L.push('      exit 66', '    fi');
     for (const [k, val] of Object.entries(set)) L.push(`    export ${k}=${shq(val)}`);
+    for (const ov of t.optionalVars ?? []) if (set[ov.name] === undefined) L.push(clearOwn(ov.name));
     const unset = p.unset[tool] ?? [];
     if (unset.length) L.push(...wrapWords('unset', unset, '    '));
     L.push(`    ${dbg(`running %s with ${v}=%s`, `"$real" ${shq(dir)}`)}`, '    ;;');
   }
   L.push('  system)');
   L.push(`    unset ${v}`);
-  for (const ov of t.optionalVars ?? []) {
-    const vals = [...new Set(m.systemClears[ov.name] ?? [])].map(shq);
-    const pats = [...vals, ...m.ownedPrefixes.map((p) => `${shq(p)}*`)];
-    L.push(`    case "\${${ov.name}-}" in ${pats.join('|')}) unset ${ov.name} ;; esac`);
-  }
+  for (const ov of t.optionalVars ?? []) L.push(clearOwn(ov.name));
   L.push(`    ${dbg(`running %s with your normal ${t.bin} folder`, '"$real"')}`);
   L.push('    export AGENTENV_PROFILE="${p0:-system}"', '    exec "$real" "$@" ;;');
   L.push('  *)');

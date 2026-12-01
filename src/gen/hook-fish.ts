@@ -177,7 +177,10 @@ export function generateFishHook(m: ShellModel): string {
     '        printf \'agentenv: unknown profile "%s" here (see: agentenv profiles); no profile folder is exported in this shell\\n\' "$p" >&2',
   );
   for (const mv of m.managed) {
-    L.push(`        if not ${handSet(mv.name)}`);
+    // Not `if not A; and not B`: fish's `not` takes only the first command.
+    L.push(`        if ${handSet(mv.name)}`);
+    L.push('            true # set by hand: leave it alone');
+    L.push('        else');
     L.push(`            set -e ${mv.name}`);
     L.push('        end');
     L.push(`        set -g _agentenv_x_${mv.name} ''`);

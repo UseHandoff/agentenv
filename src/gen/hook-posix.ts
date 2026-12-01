@@ -18,7 +18,11 @@ const CONFIG_COMMANDS = 'init|add|adopt|link|migrate|remove|rename|global|local|
  * folder variable that differs from them was set by hand and is left alone. In a new shell that
  * inherited the values, AGENTENV_ACTIVE marks them as agentenv's.
  */
-export function generatePosixHook(m: ShellModel, shell: PosixShell, o: { shPlugins?: readonly string[] } = {}): string {
+export function generatePosixHook(
+  m: ShellModel,
+  shell: PosixShell,
+  o: { shPlugins?: readonly string[]; forEval?: boolean } = {},
+): string {
   const file = path.join(m.shellDir, `agentenv.${shell}`);
   const rc = shell === 'zsh' ? '~/.zshrc' : '~/.bashrc (on macOS, ~/.bash_profile)';
   const S = shq(m.shimsDir);
@@ -51,7 +55,9 @@ export function generatePosixHook(m: ShellModel, shell: PosixShell, o: { shPlugi
   L.push('_agentenv_path');
   L.push('');
   L.push('# The rest is for interactive shells only.');
-  L.push('case $- in *i*) ;; *) return 0 2>/dev/null || exit 0 ;; esac');
+  // Printed for eval, a `return` or `exit` would stop the script or startup file that evals it.
+  if (o.forEval) L.push('case $- in *i*)');
+  else L.push('case $- in *i*) ;; *) return 0 2>/dev/null || exit 0 ;; esac');
   L.push('');
   L.push('# At each prompt: if a later startup line put a folder before the shims, move them back to the front.');
   L.push('_agentenv_front() {');
@@ -224,11 +230,9 @@ export function generatePosixHook(m: ShellModel, shell: PosixShell, o: { shPlugi
     // Plugins that change this shell (agentenv-sh-<name>): their output is shell code, run here.
     L.push('  case "${1-}" in');
     L.push(`    ${sh.map(shq).join('|')})`);
-    L.push('      t=${TMPDIR:-/tmp}/agentenv-sh.$$');
-    L.push('      command agentenv "sh-$@" > "$t"');
+    L.push('      t=$(command agentenv "sh-$@")');
     L.push('      s=$?');
-    L.push('      [ "$s" -ne 0 ] || . "$t"');
-    L.push('      command rm -f "$t"');
+    L.push('      [ "$s" -ne 0 ] || eval "$t"');
     L.push('      return $s ;;');
     L.push('  esac');
   }
@@ -292,5 +296,6 @@ export function generatePosixHook(m: ShellModel, shell: PosixShell, o: { shPlugi
     L.push('_agentenv_pwd=$PWD');
     L.push('_agentenv_hook');
   }
+  if (o.forEval) L.push(';; esac');
   return L.join('\n') + '\n';
 }

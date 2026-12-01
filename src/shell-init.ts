@@ -32,6 +32,9 @@ export function shellOf(shell: string): InitShell | undefined {
   return name === 'zsh' || name === 'bash' || name === 'fish' ? name : undefined;
 }
 
+/** The files a bash login shell looks for, in its order (it reads only the first one). */
+const BASH_LOGIN_FILES = ['.bash_profile', '.bash_login', '.profile'] as const;
+
 /** The startup file `init` uses for a shell. */
 export async function startupFileFor(
   shell: InitShell,
@@ -42,9 +45,9 @@ export async function startupFileFor(
   if (shell === 'zsh') return path.join(env.ZDOTDIR || home, '.zshrc');
   if (shell === 'fish') return path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'fish', 'config.fish');
   if (platform !== 'darwin') return path.join(home, '.bashrc');
-  // macOS terminals start bash as a login shell (~/.bash_profile); ~/.bashrc when there's no ~/.bash_profile.
-  const profile = path.join(home, '.bash_profile');
-  return (await lstatOrUndefined(profile)) ? profile : path.join(home, '.bashrc');
+  // macOS terminals start bash as a login shell: it reads the first of these, and never ~/.bashrc.
+  for (const f of BASH_LOGIN_FILES) if (await lstatOrUndefined(path.join(home, f))) return path.join(home, f);
+  return path.join(home, '.bash_profile');
 }
 
 /** `p` written for a startup file: "$HOME/…" when it is under your home folder, else single-quoted. */
@@ -177,7 +180,8 @@ export async function initShell(o: {
 
 /**
  * `agentenv init --remove`: takes the marked block out (and the blank line `init` put before it), nothing else. With
- * ZDOTDIR set, a block left in ~/.zshrc (written before ZDOTDIR was known) is found and taken out too.
+ * ZDOTDIR set, a block left in ~/.zshrc (written before ZDOTDIR was known) is found and taken out too, and so is one in
+ * any of bash's startup files (which one `init` uses depends on the ones there were).
  */
 export async function removeShellInit(o: {
   home: string;
@@ -193,13 +197,18 @@ export async function removeShellInit(o: {
     const plain = await startupFileFor(sh, o.home, { ...env, ZDOTDIR: undefined });
     if (plain !== first) places.push(plain);
   }
+  if (sh === 'bash')
+    for (const f of [...BASH_LOGIN_FILES, '.bashrc'])
+      if (!places.includes(path.join(o.home, f))) places.push(path.join(o.home, f));
+  let result: { file: string; changed: boolean } | undefined;
   for (const file of places) {
     const text = await readTextOrUndefined(file).catch(() => undefined);
     const found = text === undefined ? null : findBlock(text);
     if (text === undefined || !found) continue;
-    return removeBlock(file, text, found);
+    const r = await removeBlock(file, text, found);
+    if (!result || (r.changed && !result.changed)) result = r;
   }
-  return { file: first, changed: false };
+  return result ?? { file: first, changed: false };
 }
 
 async function removeBlock(

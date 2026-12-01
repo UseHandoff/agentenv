@@ -160,10 +160,11 @@ export async function load(ctx: Ctx): Promise<{ setup: Setup; exists: boolean }>
 
 /**
  * Regenerates shims and hook files after a change. Each shim keeps the binary it already runs (see
- * RehashOptions.refresh); a line says so whenever that binary changes.
+ * RehashOptions.refresh); a line says so whenever that binary changes. The setup is read again under the lock, so a
+ * slower process never puts back shims for an older one.
  */
-export async function regenerate(ctx: Ctx, setup: Setup, opts: { refresh?: boolean } = {}): Promise<RehashResult> {
-  const r = await rehash({ root: ctx.root, env: ctx.env, setup, cwd: ctx.physicalCwd, ...opts });
+export async function regenerate(ctx: Ctx, opts: { refresh?: boolean } = {}): Promise<RehashResult> {
+  const r = await rehash({ root: ctx.root, env: ctx.env, cwd: ctx.physicalCwd, ...opts });
   printWarnings(ctx, r.warnings);
   if (!opts.refresh) {
     for (const s of r.shims) {
@@ -183,7 +184,7 @@ export async function regenerate(ctx: Ctx, setup: Setup, opts: { refresh?: boole
 /** Makes a change under the lock (an old setup moves to folders first), then regenerates shims and hook files. */
 export async function commit<T>(ctx: Ctx, fn: (setup: Setup) => Promise<T>): Promise<{ value: T; setup: Setup }> {
   const done = await change({ root: ctx.root, env: ctx.env }, fn, { rehash: false });
-  await regenerate(ctx, done.setup);
+  await regenerate(ctx);
   return done;
 }
 

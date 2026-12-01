@@ -4,6 +4,7 @@
  * while the lock is held (a change that calls another) don't wait for themselves.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -29,12 +30,34 @@ function alive(pid: number): boolean {
   }
 }
 
+/** A lock whose process is gone. One that has just been released (no file) is not stale: there is nothing to take. */
 async function stale(file: string): Promise<boolean> {
   const text = await readTextOrUndefined(file).catch(() => undefined);
   const st = await fs.stat(file).catch(() => undefined);
-  if (!st) return true;
+  if (!st) return false;
   const pid = Number(/^(\d+)/.exec(text ?? '')?.[1] ?? NaN);
   return Date.now() - st.mtimeMs > STALE_MS && !alive(pid);
+}
+
+/**
+ * Takes out a stale lock. One process at a time (`<lock>.stale`, made exclusively), and it looks again first, so a
+ * lock another process has just made is never deleted. True when it took the lock out.
+ */
+async function dropStale(file: string): Promise<boolean> {
+  const guard = `${file}.stale`;
+  try {
+    await fs.writeFile(guard, '', { flag: 'wx', mode: 0o600 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false; // another waiter is at it
+    throw e;
+  }
+  try {
+    if (!(await stale(file))) return false;
+    await fs.rm(file, { force: true });
+    return true;
+  } finally {
+    await fs.rm(guard, { force: true });
+  }
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -48,21 +71,19 @@ export async function withLock<T>(root: string, fn: () => Promise<T>, o: { waitM
   const held = HELD.getStore();
   if (held?.has(key)) return fn();
   const file = lockFile(root);
+  const text = `${process.pid} ${new Date().toISOString()} ${randomBytes(8).toString('hex')}\n`;
   const deadline = Date.now() + (o.waitMs ?? 15_000);
   for (;;) {
     try {
-      await fs.writeFile(file, `${process.pid} ${new Date().toISOString()}\n`, { flag: 'wx', mode: 0o600 });
+      await fs.writeFile(file, text, { flag: 'wx', mode: 0o600 });
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      if (await stale(file)) {
-        await fs.rm(file, { force: true });
-        continue;
-      }
+      if ((await stale(file)) && (await dropStale(file))) continue;
       if (Date.now() > deadline)
         throw new AgentenvError('locked', `${file}: another agentenv change is still running`, {
           exitCode: EXIT.failure,
-          hint: 'try again in a moment; if no agentenv is running, delete that file',
+          hint: 'try again in a moment; if no agentenv is running, delete that file (and lock.stale next to it)',
         });
       await sleep(25 + Math.floor(Math.random() * 25));
     }
@@ -70,6 +91,7 @@ export async function withLock<T>(root: string, fn: () => Promise<T>, o: { waitM
   try {
     return await HELD.run(new Set([...(held ?? []), key]), fn);
   } finally {
-    await fs.rm(file, { force: true });
+    // Only this call's own lock: if someone deleted it by hand, the file there now is another process's.
+    if ((await readTextOrUndefined(file)) === text) await fs.rm(file, { force: true });
   }
 }
