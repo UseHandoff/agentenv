@@ -72,11 +72,12 @@ export async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
   const { setup, exists } = await load(ctx);
   if (dash) {
     if (!shell) throw usage('give the shell (zsh, bash or fish): $SHELL is not one of them', ctx.command);
-    if (!values['no-rehash']) await regenerate(ctx, setup);
-    ctx.out(hookText(await shellModel(ctx.root, setup, ctx.env), shell, await shPlugins(ctx.root)).trimEnd());
+    if (!values['no-rehash']) await regenerate(ctx);
+    const model = await shellModel(ctx.root, setup, ctx.env);
+    ctx.out(hookText(model, shell, await shPlugins(ctx.root), { forEval: true }).trimEnd());
     return 0;
   }
-  const r = await regenerate(ctx, setup, { refresh: true });
+  const r = await regenerate(ctx, { refresh: true });
   ctx.out(`agentenv is set up in ${ctx.root}${exists ? ' (it already was; files regenerated)' : ''}.`);
   if (r.unsupported) {
     ctx.out('');
@@ -161,9 +162,9 @@ export async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
 
 export async function cmdRehash(ctx: Ctx, args: string[]): Promise<number> {
   parse(ctx, args, {});
-  const { setup, exists } = await load(ctx);
+  const { exists } = await load(ctx);
   if (!exists) note(ctx, `nothing set up yet in ${ctx.root}; run: agentenv init`);
-  const r = await regenerate(ctx, setup, { refresh: true });
+  const r = await regenerate(ctx, { refresh: true });
   if (r.unsupported) {
     ctx.out(`${r.unsupported}.`);
     return 0;
@@ -200,8 +201,7 @@ export async function cmdMigrate(ctx: Ctx, args: string[]): Promise<number> {
     throw new AgentenvError('migration-stopped', `stopped, nothing changed: ${r.stopped}`, { exitCode: EXIT.usage });
   }
   if (r.migrated) {
-    const { setup } = await load(ctx);
-    await regenerate(ctx, setup);
+    await regenerate(ctx);
     ctx.out('An older agentenv now refuses this folder (it says "made by a newer agentenv") until it is updated.');
   }
   return 0;

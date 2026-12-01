@@ -86,6 +86,8 @@ export async function unlinkTool(
   const done = await change(o, async (s) => {
     const e = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
     if (!e || e.aliasOf !== undefined) return 'unknown' as const;
+    // A broken entry can be a link at the profile itself: what it points at isn't this profile's.
+    if ((await lstatOrUndefined(profilePath(s.root, name)))?.isSymbolicLink()) return 'unknown' as const;
     const at = entryPath(s.root, name, tool);
     const st = await lstatOrUndefined(at);
     if (!st) return 'unknown' as const;
@@ -242,6 +244,12 @@ export async function renameProfile(
       throw new AgentenvError('exists', `profile "${to}" already exists`, { exitCode: EXIT.usage });
     const pfrom = profilePath(root, from);
     const pto = profilePath(root, to);
+    // A link that isn't a working alias: every path inside it is another profile's, or not agentenv's at all.
+    if (e.aliasOf === undefined && (await lstatOrUndefined(pfrom))?.isSymbolicLink())
+      throw new AgentenvError('broken-entry', `"${from}" is a broken link (${pfrom}), so it can't be renamed`, {
+        exitCode: EXIT.usage,
+        hint: `fix the link, or take it out: agentenv remove ${from}`,
+      });
     if (e.aliasOf !== undefined) {
       await fs.symlink(e.aliasOf, pto);
       await dropName(root, from);
@@ -269,7 +277,7 @@ export async function renameProfile(
       if (hasReal) await writeProfileFile(root, from, 'held', o.alias === false ? '' : to);
       else {
         if ((await fs.readdir(pfrom)).length === 0) await fs.rmdir(pfrom);
-        else await writeProfileFile(root, from, 'held', '');
+        else await writeProfileFile(root, from, 'held', o.alias === false ? '' : to);
         if (o.alias !== false && !(await lstatOrUndefined(pfrom))) await fs.symlink(to, pfrom);
       }
       for (const a of Object.values(s.profiles)) {

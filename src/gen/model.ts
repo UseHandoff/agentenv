@@ -54,7 +54,7 @@ export interface ShellModel {
   managed: Array<{ tool: ToolId; name: string }>;
   /** Values the current setup makes agentenv export, per managed variable: [profile, value]. */
   ours: Record<string, Array<[string, string]>>;
-  /** Values the `system` profile clears, per opt-in variable. */
+  /** Values agentenv may have exported, per opt-in variable: `system` and profiles without it clear them. */
   systemClears: Record<string, string[]>;
 }
 

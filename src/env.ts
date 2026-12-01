@@ -46,6 +46,13 @@ export function consoleValues(setup: Setup, root: string): string[] {
   return [...out];
 }
 
+/** True when `value` is a Console folder agentenv exported for some profile (or is empty), not one set by hand. */
+function ownConsoleValue(setup: Setup, root: string, value: string | undefined): boolean {
+  if (value === undefined) return false;
+  if (value === '' || ownedPrefixes([root]).some((p) => value.startsWith(p))) return true;
+  return consoleValues(setup, root).includes(value);
+}
+
 /** Variables that carry agentenv's own state from a shell or a parent run into the tools it starts. */
 export const AGENTENV_STATE_ENV: readonly string[] = Object.freeze([
   'AGENTENV_PROFILE',
@@ -115,11 +122,7 @@ export function planEnv(
     for (const id of ids) {
       const t = TOOLS[id];
       if (!(setup.settings.respectHandSetEnv && isHandSet(setup, id, base, { roots }))) unset.add(t.homeVar);
-      if (id === 'claude') {
-        const value = base[CONSOLE_VAR];
-        const prefix = ownedPrefixes(roots).some((p) => value?.startsWith(p));
-        if (value === '' || prefix || consoleValues(setup, opts.root).includes(value ?? '\0')) unset.add(CONSOLE_VAR);
-      }
+      if (id === 'claude' && ownConsoleValue(setup, opts.root, base[CONSOLE_VAR])) unset.add(CONSOLE_VAR);
     }
     set.AGENTENV_PROFILE = SYSTEM;
   } else {
@@ -141,6 +144,9 @@ export function planEnv(
       if (id === 'claude' && e.console) {
         if (e.console.broken) throw brokenError(profile, 'Console folder', e.console.broken);
         set[CONSOLE_VAR] = e.console.dir;
+      } else if (id === 'claude' && ownConsoleValue(setup, opts.root, base[CONSOLE_VAR])) {
+        // Another profile's Console folder (from the hook or a parent run) never reaches this one.
+        unset.add(CONSOLE_VAR);
       }
       for (const name of t.credentialEnv) {
         if (keep.has(name)) {

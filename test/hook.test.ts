@@ -345,4 +345,20 @@ describe.skipIf(!FISH)('fish hook', () => {
     expect(o.C).toEqual(['', '', '', '']);
     expect(o.D).toEqual([personal, '', 'personal', 'personal']);
   });
+
+  it('clears the folder it exported when the profile here is unknown', async () => {
+    const hook = path.join(sb.root, 'shell', 'agentenv.fish');
+    const script = [
+      `source '${hook}'`,
+      `cd '${acme}'`,
+      show('A', 'fish'),
+      'set -gx AGENTENV_PROFILE gone',
+      '_agentenv_hook',
+      show('B', 'fish'),
+    ].join('; ');
+    const r = await sb.spawn(FISH ?? '', ['--no-config', '-i', '-c', script], { cwd: sb.home, env: shellEnv() });
+    const o = lines(r.stdout);
+    expect(o.A, r.stderr).toEqual([work.claude, work.codex, 'work', '']);
+    expect(o.B, r.stderr).toEqual(['', '', '', 'gone']);
+  });
 });

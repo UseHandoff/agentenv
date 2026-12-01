@@ -38,7 +38,14 @@ describe('the startup file per shell', () => {
     expect(await startupFileFor('zsh', home)).toBe(path.join(home, '.zshrc'));
     expect(await startupFileFor('zsh', home, { ZDOTDIR: path.join(home, 'z') })).toBe(path.join(home, 'z', '.zshrc'));
     expect(await startupFileFor('bash', home, {}, 'linux')).toBe(path.join(home, '.bashrc'));
-    expect(await startupFileFor('bash', home, {}, 'darwin')).toBe(path.join(home, '.bashrc'));
+    expect(await startupFileFor('bash', home, {}, 'darwin')).toBe(path.join(home, '.bash_profile'));
+    // A bash login shell never reads ~/.bashrc, and reads only the first of its own files.
+    await fs.writeFile(path.join(home, '.bashrc'), '');
+    expect(await startupFileFor('bash', home, {}, 'darwin')).toBe(path.join(home, '.bash_profile'));
+    await fs.writeFile(path.join(home, '.profile'), '');
+    expect(await startupFileFor('bash', home, {}, 'darwin')).toBe(path.join(home, '.profile'));
+    await fs.writeFile(path.join(home, '.bash_login'), '');
+    expect(await startupFileFor('bash', home, {}, 'darwin')).toBe(path.join(home, '.bash_login'));
     await fs.writeFile(path.join(home, '.bash_profile'), '');
     expect(await startupFileFor('bash', home, {}, 'darwin')).toBe(path.join(home, '.bash_profile'));
     expect(await startupFileFor('fish', home)).toBe(path.join(home, '.config', 'fish', 'config.fish'));
@@ -90,6 +97,14 @@ describe.skipIf(!POSIX)('initShell', () => {
     await removeShellInit({ home, shell: 'bash' });
     await initShell({ home, shell: 'bash', root: path.join(base, 'elsewhere') });
     expect(await fs.readFile(f, 'utf8')).toContain(`'${path.join(base, 'elsewhere', 'shell', 'agentenv.bash')}'`);
+  });
+
+  it('--remove takes the block out of every bash startup file that has it', async () => {
+    const block = `${BLOCK_START}\n. /x/agentenv.bash\n${BLOCK_END}\n`;
+    for (const f of ['.bashrc', '.bash_profile']) await fs.writeFile(path.join(home, f), `one\n${block}two\n`);
+    expect((await removeShellInit({ home, shell: 'bash' })).changed).toBe(true);
+    for (const f of ['.bashrc', '.bash_profile'])
+      expect(await fs.readFile(path.join(home, f), 'utf8')).toBe('one\ntwo\n');
   });
 
   it('fish gets its own syntax, and a missing config.fish is made', async () => {

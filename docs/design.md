@@ -156,8 +156,8 @@ folder labels, global profile and settings. At run time a shim reads only `.agen
 real='/opt/homebrew/bin/claude'
 …                                   # PATH search if the binary is gone (shims and project folders skipped)
 p=${AGENTENV_PROFILE-}; s='AGENTENV_PROFILE'; p0=
-…                                   # a hand-set CLAUDE_CONFIG_DIR: exec as-is
 case $p in 'outer') p0=$p; p= ;; esac   # a profile with no claude folder doesn't decide claude
+…                                   # a hand-set CLAUDE_CONFIG_DIR: exec as-is
 …                                   # AGENTENV_DIR, then the walk over approved .agentenv files and rules
 case $p in
   'work') export CLAUDE_CONFIG_DIR='/Users/you/.agentenv/profiles/work/claude'; unset ANTHROPIC_API_KEY … ;;
@@ -193,7 +193,8 @@ The hook files (`shell/agentenv.{zsh,bash,fish}`) are generated like the shims. 
 
 **`agentenv init [<shell>]`** (rbenv 1.3's `init`, with a way back) sets up the root, shims and hook files, then adds
 one marked block to your login shell's startup file (`$SHELL`, or the shell named): zsh `${ZDOTDIR:-$HOME}/.zshrc`;
-bash `~/.bash_profile` on macOS (`~/.bashrc` when there's none) and `~/.bashrc` elsewhere; fish
+bash, on macOS, the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile` there is (else a new
+`~/.bash_profile`: a login shell never reads `~/.bashrc`), and `~/.bashrc` elsewhere; fish
 `${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish`.
 
 ```sh

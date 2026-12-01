@@ -46,8 +46,9 @@ puts that folder on `PATH`.
 agentenv init                     # once: ~/.agentenv, the shims, and agentenv's block in your shell's startup file
 ```
 
-`init` adds one marked block to `~/.zshrc` (zsh), `~/.bash_profile` (bash on macOS; `~/.bashrc` when there's none, and
-on Linux) or `~/.config/fish/config.fish` (fish), then you open a new terminal. Nothing else in the file changes.
+`init` adds one marked block to `~/.zshrc` (zsh), `~/.config/fish/config.fish` (fish) or bash's startup file, then you
+open a new terminal. For bash that is `~/.bashrc` on Linux; on macOS, the first of `~/.bash_profile`, `~/.bash_login`
+and `~/.profile` there is, else a new `~/.bash_profile`. Nothing else in the file changes.
 `agentenv init --print` only prints the line; `agentenv init --remove` takes the block out.
 
 ```sh

@@ -10,6 +10,7 @@ import { generateFishHook } from './gen/hook-fish.ts';
 import { generatePosixHook } from './gen/hook-posix.ts';
 import { buildShellModel, type ShellModel } from './gen/model.ts';
 import { bakedRealPath, generatedVersion, generateShim } from './gen/shim.ts';
+import { withLock } from './lock.ts';
 import { homeFrom, isInside, isShellSafePath } from './paths.ts';
 import type { Setup } from './setup-model.ts';
 import { ensureRoot, readLayout, realRoot } from './store.ts';
@@ -42,7 +43,7 @@ export interface RehashResult {
 export interface RehashOptions {
   root: string;
   env: Env;
-  /** The setup to generate from (read again when missing). */
+  /** The setup to generate from, read under the lock by the caller (read here, under the lock, when missing). */
   setup?: Setup;
   /**
    * Look each tool up on PATH again (`init` and `rehash`). Without it (every other command that
@@ -108,8 +109,13 @@ export async function projectFolders(setup: Setup, env: Env, cwd?: string): Prom
   return all.filter((f) => f.spellings.every((s) => s !== '/' && !isInside(home, s)));
 }
 
-export function hookText(model: ShellModel, shell: Shell, sh: readonly string[] = []): string {
-  return shell === 'fish' ? generateFishHook(model) : generatePosixHook(model, shell, { shPlugins: sh });
+export function hookText(
+  model: ShellModel,
+  shell: Shell,
+  sh: readonly string[] = [],
+  o: { forEval?: boolean } = {},
+): string {
+  return shell === 'fish' ? generateFishHook(model) : generatePosixHook(model, shell, { shPlugins: sh, ...o });
 }
 
 export const UNSUPPORTED_PLATFORM =
@@ -117,12 +123,17 @@ export const UNSUPPORTED_PLATFORM =
 
 /**
  * Regenerates a shim for every known tool and the shell hook files from the setup. Every file
- * is written to a temp file and renamed into place.
+ * is written to a temp file and renamed into place. Holds the root's lock: without `setup`, what it writes is always the
+ * setup as it is now, never one another change has replaced.
  */
 export async function rehash(opts: RehashOptions): Promise<RehashResult> {
   if (process.platform === 'win32') return { shims: [], hooks: [], warnings: [], unsupported: UNSUPPORTED_PLATFORM };
+  await ensureRoot(opts.root);
+  return withLock(opts.root, () => rehashLocked(opts));
+}
+
+async function rehashLocked(opts: RehashOptions): Promise<RehashResult> {
   const { root, env } = opts;
-  await ensureRoot(root);
   const setup = opts.setup ?? (await readLayout(root));
   const model = await shellModel(root, setup, env);
   const warnings: Warning[] = [];

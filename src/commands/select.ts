@@ -118,7 +118,7 @@ export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
     return 0;
   }
   const pinned = await pinFolder(ctx.physicalCwd, name, { root: ctx.root, env: ctx.env, spellings: here });
-  await regenerate(ctx, pinned.setup);
+  await regenerate(ctx);
   ctx.out(`Wrote ${pinned.file} ("${name}") and approved it.`);
   await gitHint(ctx, ctx.physicalCwd, name);
   return 0;
