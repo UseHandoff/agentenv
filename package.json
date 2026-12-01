@@ -1,6 +1,6 @@
 {
   "name": "agentenv",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "rbenv for AI agent accounts: pick which Claude Code or Codex account runs, per folder or per shell, without touching your normal setup.",
   "keywords": [
     "claude",

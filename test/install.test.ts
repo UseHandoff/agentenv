@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { installCommand, installedVersion, launcherFile, NO_NODE_EXIT, NO_NODE_LINE } from '../src/install.ts';
+import { VERSION } from '../src/version.ts';
 import { POSIX, REPO } from './helpers/sandbox.ts';
 
 /**
@@ -54,7 +55,7 @@ function run(file: string, args: string[], env: Record<string, string>) {
 beforeEach(async () => {
   base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agentenv-install-')));
   root = path.join(base, 'home', '.agentenv');
-  build = await makeBuild('0.2.0');
+  build = await makeBuild(VERSION);
 });
 
 afterEach(async () => {
@@ -64,18 +65,20 @@ afterEach(async () => {
 describe.skipIf(!POSIX)('installCommand', () => {
   it('copies the build into libexec and points bin/agentenv at it; the launcher runs it with node 22', async () => {
     expect(await installedVersion({ root })).toBeNull();
-    expect(await installCommand({ root, from: build })).toEqual({ installed: true, version: '0.2.0' });
-    expect(await installedVersion({ root })).toBe('0.2.0');
-    expect(await fs.readFile(path.join(root, 'libexec', 'agentenv-0.2.0', 'VERSION'), 'utf8')).toBe('0.2.0\n');
+    expect(await installCommand({ root, from: build })).toEqual({ installed: true, version: VERSION });
+    expect(await installedVersion({ root })).toBe(VERSION);
+    expect(await fs.readFile(path.join(root, 'libexec', `agentenv-${VERSION}`, 'VERSION'), 'utf8')).toBe(
+      `${VERSION}\n`,
+    );
     const node22 = await fakeNode(path.join(base, 'node22'), 22);
     const r = await run(launcherFile(root), ['--version'], {
       PATH: `${node22}:/usr/bin:/bin`,
       HOME: path.join(base, 'home'),
     });
     expect(r.code, r.stderr).toBe(0);
-    expect(r.stdout.trim()).toBe('0.2.0');
+    expect(r.stdout.trim()).toBe(VERSION);
     // The same build again: nothing to do.
-    expect(await installCommand({ root, from: build })).toEqual({ installed: false, version: '0.2.0' });
+    expect(await installCommand({ root, from: build })).toEqual({ installed: false, version: VERSION });
   });
 
   it('refuses a node 20 and a missing node, with its line and exit 69', async () => {
@@ -96,7 +99,7 @@ describe.skipIf(!POSIX)('installCommand', () => {
     expect(await installedVersion({ root })).toBe('0.3.0');
     expect(await installCommand({ root, from: build })).toEqual({
       installed: false,
-      version: '0.2.0',
+      version: VERSION,
       kept: 'newer-installed',
     });
     expect(await installedVersion({ root })).toBe('0.3.0');
@@ -108,7 +111,7 @@ describe.skipIf(!POSIX)('installCommand', () => {
     await fs.writeFile(path.join(other, 'bin', 'agentenv'), '#!/bin/sh\necho mine\n', { mode: 0o755 });
     expect(await installCommand({ root: other, from: build })).toEqual({
       installed: false,
-      version: '0.2.0',
+      version: VERSION,
       kept: 'not-ours',
     });
     expect(await fs.readFile(path.join(other, 'bin', 'agentenv'), 'utf8')).toBe('#!/bin/sh\necho mine\n');
