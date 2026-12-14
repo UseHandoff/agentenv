@@ -20,7 +20,7 @@ import {
   unlinkTool,
 } from '../src/setup.ts';
 import { layoutOf } from '../src/store.ts';
-import { diffFingerprints, fingerprint } from './helpers/sandbox.ts';
+import { diffFingerprints, fingerprint, POSIX } from './helpers/sandbox.ts';
 
 /**
  * Profiles are folders, like rbenv's versions: what the reader makes of each kind of entry, the exact spelling a
@@ -88,7 +88,8 @@ describe('the reader', () => {
     expect(layoutOf(s)?.held.left).toMatchObject({ name: 'left', dirs: [path.join(rr, 'profiles', 'left', 'codex')] });
     expect(s.profiles.bad?.tools.claude?.broken).toMatch(/not an absolute path/);
     expect(s.profiles.bad?.tools.codex?.broken).toMatch(/isn't there/);
-    expect(s.profiles.dots?.tools.claude?.broken).toMatch(/\.\./);
+    // Windows itself takes the ".." out of a link's text when it is made, so only POSIX can hold such a link.
+    if (POSIX) expect(s.profiles.dots?.tools.claude?.broken).toMatch(/\.\./);
     expect(s.profiles.lost?.tools.claude?.broken).toMatch(/isn't a profile/);
     expect(listProfiles(s, { skipAliases: true }).map((e) => e.name)).toEqual(['bad', 'dots', 'lost', 'side', 'work']);
   });
@@ -139,16 +140,20 @@ describe('the spelling of a linked folder (Claude keys its sign-in to it)', () =
     ['NFC letters', (h: string) => path.join(h, '.claude-café')],
     ['a trailing slash', (h: string) => `${path.join(h, '.claude-slash')}/`],
   ] as const) {
-    it(`keeps ${what} byte for byte, through loadSetup and envFor`, async () => {
-      const dir = make(home);
-      await fs.mkdir(dir.replace(/\/$/, ''), { recursive: true });
-      await linkProfile('side', { claude: dir }, { root, env });
-      const s = await loadSetup({ root });
-      expect(toolFolder(s, 'side', 'claude')?.dir).toBe(dir);
-      const plan = await envFor('side', 'claude', { base: {}, root, setup: s, announceProfile: false });
-      expect(Buffer.from(plan.env.CLAUDE_CONFIG_DIR ?? '')).toEqual(Buffer.from(dir));
-      expect(keychainNames(plan.env.CLAUDE_CONFIG_DIR)).toEqual(keychainNames(dir));
-    });
+    // Windows drops a trailing slash from a link's text; Claude's sign-in is keyed to the text only on macOS.
+    it.skipIf(!POSIX && what === 'a trailing slash')(
+      `keeps ${what} byte for byte, through loadSetup and envFor`,
+      async () => {
+        const dir = make(home);
+        await fs.mkdir(dir.replace(/\/$/, ''), { recursive: true });
+        await linkProfile('side', { claude: dir }, { root, env });
+        const s = await loadSetup({ root });
+        expect(toolFolder(s, 'side', 'claude')?.dir).toBe(dir);
+        const plan = await envFor('side', 'claude', { base: {}, root, setup: s, announceProfile: false });
+        expect(Buffer.from(plan.env.CLAUDE_CONFIG_DIR ?? '')).toEqual(Buffer.from(dir));
+        expect(keychainNames(plan.env.CLAUDE_CONFIG_DIR)).toEqual(keychainNames(dir));
+      },
+    );
   }
 
   it('keeps a symlinked folder inside the path as typed, and spells real folders under the real root', async () => {
@@ -319,7 +324,8 @@ describe('changes', () => {
     });
   });
 
-  it('every change regenerates shims only when the root has shims', async () => {
+  // agentenv makes no shims on Windows yet.
+  it.skipIf(!POSIX)('every change regenerates shims only when the root has shims', async () => {
     await createProfile('work', { root, env, tools: ['claude'] });
     await expect(fs.stat(path.join(root, 'shims'))).rejects.toThrow();
     await fs.mkdir(path.join(root, 'shims'));

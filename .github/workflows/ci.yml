@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release-*']
   pull_request:
 
 permissions:
@@ -17,8 +17,7 @@ jobs:
     name: ${{ matrix.os }} / Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
-    # Shims and hooks are not supported on Windows yet (v0.2): report, don't fail the build.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    # Shims and hooks are not supported on Windows yet, so their tests skip themselves there.
     strategy:
       fail-fast: false
       matrix:

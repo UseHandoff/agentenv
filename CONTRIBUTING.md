@@ -42,7 +42,7 @@ shims back to the front of PATH at each prompt, or run `agentenv-sh-` plugins).
 ## Pull requests
 
 Describe what changed and how you tested it. Run `corepack pnpm check` first; CI runs it on Linux and macOS (and on
-Windows, where failures don't fail the build yet: shims and hooks are not supported there).
+Windows, where the shim and hook tests skip themselves: those are not supported there yet).
 By contributing you agree that your work is released under the MIT license.
 
 Releases: see `RELEASING.md`. Security reports: see `SECURITY.md`.

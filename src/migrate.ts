@@ -51,8 +51,9 @@ interface Plan {
   notes: string[];
 }
 
+/** `p` inside `root`, for the plan's lines: with "/" on every platform. */
 function rel(root: string, p: string): string {
-  const r = path.relative(root, p);
+  const r = path.relative(root, p).split(path.sep).join('/');
   return r === '' ? '.' : r;
 }
 
@@ -203,7 +204,7 @@ async function planMigration(root: string, rr: string, config: Config): Promise<
     const dir = path.dirname(path.join(root, r));
     if (dir !== root && !(await lstatOrUndefined(dir)) && !steps.some((s) => s.op === 'mkdir' && s.path === dir))
       steps.push({ op: 'mkdir', path: dir, note: `${rel(root, dir)}/` });
-    steps.push({ op: 'file', path: path.join(root, r), text, note: `${r}` });
+    steps.push({ op: 'file', path: path.join(root, r), text, note: rel(root, path.join(root, r)) });
   }
   const approvals = Object.keys(config.trusted).length;
   if (approvals) notes.push(`approvals carried over: ${approvals} (every spelling)`);
