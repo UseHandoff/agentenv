@@ -22,8 +22,8 @@ cd ~/side-project && claude   # personal account, at the same time
 - **Never touches credentials.** Each tool signs itself in; agentenv just points it at the right folder.
 - **A library too.** Read your setup, link a folder, pin a folder, and get the environment a tool should run with.
 
-Supports **Claude Code** (tested with 2.1.325) and **Codex CLI** (tested with 0.169.0). Tested on macOS with zsh and
-bash. Linux and the fish hook are **experimental**. Node 22 or newer for the `agentenv` command (the shims need none).
+Supports **Claude Code** (tested with 2.1.325) and **Codex CLI** (tested with 0.169.0). Tested on macOS and Linux with
+zsh and bash. The fish hook is **experimental**. Node 22 or newer for the `agentenv` command (the shims need none).
 MIT licensed. Status: v0.2, early.
 
 ## Install
@@ -153,6 +153,8 @@ folder forever: a linked folder is used by the link's text (never resolved), a r
 Claude never deletes old entries: `agentenv explain claude` shows a profile's entry names (computed, never read), and
 `agentenv remove` prints the `security delete-generic-password` commands for you to run. Moving `~/.agentenv` changes
 its real folders' spelling, so Claude asks you to sign in again there (linked folders aren't affected).
+
+Found a way around any of this? See [SECURITY.md](SECURITY.md).
 
 ## FAQ
 

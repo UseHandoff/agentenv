@@ -1,6 +1,6 @@
 {
   // Builds dist/ (the CLI the tests run, and what a published package ships). Relative imports end in .ts in the
-  // source; rewriteRelativeImportExtensions (from tsconfig.base.json) turns them into .js in dist/.
+  // source; rewriteRelativeImportExtensions (in tsconfig.json) turns them into .js in dist/.
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": false,

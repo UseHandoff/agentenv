@@ -1,0 +1,87 @@
+# Publishes a version tag (v0.2.1) to npm, then makes the GitHub release with the tarball and the Homebrew formula.
+# Nothing runs without a tag. Setup and steps: RELEASING.md.
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-node v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+
+      - name: The tag is the package's version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+
+      - name: Install shells for the shim and hook tests
+        run: sudo apt-get update && sudo apt-get install -y zsh fish dash
+
+      - run: corepack pnpm install --frozen-lockfile
+      - run: corepack pnpm check
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the GitHub release
+      id-token: write # npm trusted publishing: no npm token is stored anywhere
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-node v7.1.0 (Node 24 brings an npm new enough for trusted publishing, 11.5.1)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+
+      - run: corepack pnpm install --frozen-lockfile
+
+      - name: Pack
+        run: npm pack
+
+      # A version already on npm (the first one is published by hand) is fine only if it holds the same files. Its own
+      # tarball is used from then on: packing on another system gives other bytes, and the formula has npm's checksum.
+      - name: Publish to npm
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          if [ -z "$(npm view "agentenv@$version" version 2>/dev/null)" ]; then
+            npm publish "./agentenv-$version.tgz"
+          else
+            mkdir here npm
+            tar -xzf "agentenv-$version.tgz" -C here
+            npm pack "agentenv@$version"
+            tar -xzf "agentenv-$version.tgz" -C npm
+            diff -r here npm
+          fi
+
+      - name: Homebrew formula
+        run: node scripts/homebrew-formula.js agentenv-*.tgz > agentenv.rb
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" agentenv-*.tgz agentenv.rb --verify-tag --generate-notes
