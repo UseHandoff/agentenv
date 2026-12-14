@@ -1,9 +1,8 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { CLI, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
+import { agentenvOnPath, firstFile, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 /**
  * The hook files on the folder layout (L34): `<root>/bin` and the shims first on PATH and moved back to the front at a
@@ -12,20 +11,13 @@ import { CLI, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
 let sb: Sandbox;
 let binDir: string;
 
-async function find(cands: string[]): Promise<string | undefined> {
-  for (const c of cands) if (await fs.stat(c).catch(() => undefined)) return c;
-  return undefined;
-}
-const ZSH = POSIX ? await find(['/bin/zsh', '/usr/bin/zsh']) : undefined;
-const BASH = POSIX ? await find(['/bin/bash', '/usr/bin/bash']) : undefined;
+const ZSH = await firstFile(['/bin/zsh', '/usr/bin/zsh']);
+const BASH = await firstFile(['/bin/bash', '/usr/bin/bash']);
 
 beforeAll(async () => {
   if (!POSIX) return;
   sb = await sandbox();
-  binDir = await sb.mkdir('bin');
-  await fs.writeFile(path.join(binDir, 'agentenv'), `#!/bin/sh\nexec '${process.execPath}' '${CLI}' "$@"\n`, {
-    mode: 0o755,
-  });
+  binDir = await agentenvOnPath(sb);
   for (const args of [['init'], ['add', 'work'], ['add', 'personal', '--tools', 'claude']]) {
     const r = await sb.run(args);
     expect(r.code, r.stderr).toBe(0);

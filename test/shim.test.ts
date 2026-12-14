@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { loadSetup } from '../src/setup.ts';
 
-import { fakeOutput, POSIX, sandbox, writeFakeTool, type Sandbox } from './helpers/sandbox.ts';
+import { fakeOutput, POSIX, posixShells, sandbox, writeFakeTool, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 let acme: string;
@@ -40,18 +40,7 @@ beforeAll(async () => {
 });
 afterAll(() => sb?.cleanup());
 
-const CANDIDATES = ['/bin/sh', '/bin/bash', '/bin/zsh', '/bin/dash', '/usr/bin/dash', '/usr/bin/zsh'];
-const SHELLS: string[] = [];
-if (POSIX) {
-  const seen = new Set<string>();
-  for (const s of CANDIDATES) {
-    const real = await fs.realpath(s).catch(() => undefined);
-    if (real && !seen.has(path.basename(s))) {
-      seen.add(path.basename(s));
-      SHELLS.push(s);
-    }
-  }
-}
+const SHELLS = await posixShells();
 
 describe.skipIf(!POSIX)('generated shims', () => {
   it('are POSIX sh with builtins only: sh -n passes, no command substitution', async () => {

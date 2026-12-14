@@ -2,11 +2,9 @@ import path from 'node:path';
 
 import type { ShellModel } from './model.ts';
 import { shq } from './quote.ts';
-import { hasLabelCheck, headerLines, ownedValuePatterns, posixLabelWalk, posixWalk } from './shim.ts';
+import { CONFIG_COMMANDS, hasLabelCheck, headerLines, ownedValuePatterns, posixLabelWalk, posixWalk } from './shim.ts';
 
 export type PosixShell = 'zsh' | 'bash';
-
-const CONFIG_COMMANDS = 'init|add|adopt|link|migrate|remove|rename|global|local|trust|label|rehash';
 
 /**
  * The optional hook for zsh or bash: a static file you source at the end of your startup file.
@@ -239,7 +237,7 @@ export function generatePosixHook(
   L.push('  command agentenv "$@"');
   L.push('  s=$?');
   L.push('  case "${1-}" in');
-  L.push(`    ${CONFIG_COMMANDS}) if [ -f ${shq(file)} ]; then . ${shq(file)}; fi; hash -r 2>/dev/null ;;`);
+  L.push(`    ${CONFIG_COMMANDS.join('|')}) if [ -f ${shq(file)} ]; then . ${shq(file)}; fi; hash -r 2>/dev/null ;;`);
   L.push('  esac');
   L.push('  return $s');
   L.push('}');
@@ -282,12 +280,15 @@ export function generatePosixHook(
     L.push('add-zsh-hook precmd _agentenv_front');
     L.push('_agentenv_hook');
   } else {
+    // What comes after it in PROMPT_COMMAND still sees the last command's exit status.
     L.push('_agentenv_prompt() {');
+    L.push('  local s=$?');
     L.push('  _agentenv_front');
     L.push('  if [ "$PWD" != "${_agentenv_pwd-}" ]; then');
     L.push('    _agentenv_pwd=$PWD');
     L.push('    _agentenv_hook');
     L.push('  fi');
+    L.push('  return $s');
     L.push('}');
     L.push('case ";${PROMPT_COMMAND-};" in');
     L.push("  *';_agentenv_prompt;'*) ;;");

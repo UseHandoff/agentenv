@@ -9,7 +9,7 @@ export {
   type ProfileConfig,
   type Settings,
   type ToolConfig,
-} from './config.ts';
+} from './legacy.ts';
 export {
   initShell,
   installCommand,

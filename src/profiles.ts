@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { change } from './change.ts';
+import { change, type ChangeOptions } from './change.ts';
 import { AgentenvError, EXIT, type Warning } from './errors.ts';
 import { ensureDir, lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.ts';
-import type { ToolConfig } from './legacy.ts';
+import { isObject, type ToolConfig } from './legacy.ts';
 import { assertLabel, assertProfileName, checkAdoptedPath, homeFrom, isInside } from './paths.ts';
-import type { Setup } from './setup-model.ts';
+import { ownEntry, type Setup } from './setup-model.ts';
+import type { RehashResult } from './rehash.ts';
 import { entryPath, layoutOf, profilePath, profilesDir, writeProfileFile } from './store.ts';
 import { CREDENTIAL_ENV, managedVars, seedFiles, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
@@ -17,6 +18,8 @@ export interface ProfileChange {
   /** Folders created by this call. */
   created: string[];
   warnings: Warning[];
+  /** The shims' regeneration, when there was one. */
+  rehashed?: RehashResult;
 }
 
 /**
@@ -24,7 +27,7 @@ export interface ProfileChange {
  * whether `profiles/<name>/` is a held folder left by `remove` (reused, with a warning).
  */
 async function claimName(s: Setup, root: string, name: string): Promise<boolean> {
-  const e = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+  const e = ownEntry(s, name);
   const held = layoutOf(s)?.held[name];
   if (held?.for !== undefined)
     throw new AgentenvError(
@@ -58,63 +61,70 @@ async function claimName(s: Setup, root: string, name: string): Promise<boolean>
  */
 export async function createProfile(
   name: string,
-  opts: { root?: string; env?: Env; label?: string; tools?: readonly ToolId[]; auth?: ToolConfig['auth'] } = {},
+  opts: {
+    root?: string;
+    env?: Env;
+    label?: string;
+    tools?: readonly ToolId[];
+    auth?: ToolConfig['auth'];
+    rehash?: ChangeOptions['rehash'];
+  } = {},
 ): Promise<ProfileChange> {
   assertProfileName(name);
   if (opts.label !== undefined) assertLabel(opts.label);
   const warnings: Warning[] = [];
   const created: string[] = [];
   const tools = opts.tools && opts.tools.length > 0 ? opts.tools : TOOL_IDS;
-  const done = await change(
-    { ...(opts.root && { root: opts.root }), ...(opts.env && { env: opts.env }) },
-    async (s) => {
-      const root = s.root;
-      const reuse = await claimName(s, root, name);
-      const pdir = profilePath(root, name);
-      await ensureDir(profilesDir(root), 0o700);
-      await ensureDir(pdir, 0o700);
-      if (reuse) await fs.rm(path.join(pdir, 'held'), { force: true });
-      for (const id of tools) {
-        const t = TOOLS[id];
-        const at = entryPath(root, name, id);
-        const spelled = path.join(s.realRoot, 'profiles', name, t.folder);
-        const st = await lstatOrUndefined(at);
-        if (st?.isSymbolicLink()) continue; // a folder kept elsewhere: never written to
-        if (st && !st.isDirectory()) throw new AgentenvError('not-a-folder', `${at} exists and is not a folder`);
-        if (st) {
-          if (reuse)
-            warnings.push({
-              code: 'reused-folder',
-              message: `${spelled} already exists and belonged to no profile (left by a removed one). "${name}" uses it now, with any ${t.name} login still in it; to start fresh, run "agentenv remove ${name}", delete the folder, and add it again`,
-            });
-          continue;
-        }
-        await ensureDir(at, 0o700);
-        created.push(spelled);
-        for (const [file, text] of Object.entries(seedFiles(t, name))) {
-          await writeFileAtomic(path.join(at, file), text, 0o600);
-        }
+  const done = await change({ root: opts.root, env: opts.env, rehash: opts.rehash }, async (s) => {
+    const root = s.root;
+    const reuse = await claimName(s, root, name);
+    const pdir = profilePath(root, name);
+    await ensureDir(profilesDir(root), 0o700);
+    await ensureDir(pdir, 0o700);
+    if (reuse) await writeProfileFile(root, name, 'held', undefined);
+    for (const id of tools) {
+      const t = TOOLS[id];
+      const at = entryPath(root, name, id);
+      const spelled = path.join(s.realRoot, 'profiles', name, t.folder);
+      const st = await lstatOrUndefined(at);
+      if (st?.isSymbolicLink()) continue; // a folder kept elsewhere: never written to
+      if (st && !st.isDirectory()) throw new AgentenvError('not-a-folder', `${at} exists and is not a folder`);
+      if (st) {
+        if (reuse)
+          warnings.push({
+            code: 'reused-folder',
+            message: `${spelled} already exists and belonged to no profile (left by a removed one). "${name}" uses it now, with any ${t.name} login still in it; to start fresh, run "agentenv remove ${name}", delete the folder, and add it again`,
+          });
+        continue;
       }
-      if (opts.auth !== undefined) {
-        const e = s.profiles[name];
-        const keep = new Set(e?.keepEnv ?? []);
-        for (const id of tools)
-          for (const v of CREDENTIAL_ENV[id]) {
-            if (opts.auth === 'api-key') keep.add(v);
-            else keep.delete(v);
-          }
-        await writeProfileFile(root, name, 'keep-env', [...keep]);
+      await ensureDir(at, 0o700);
+      created.push(spelled);
+      for (const [file, text] of Object.entries(seedFiles(t, name))) {
+        await writeFileAtomic(path.join(at, file), text, 0o600);
       }
-      if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
-    },
-  );
-  return { setup: done.setup, created, warnings };
+    }
+    if (opts.auth !== undefined) {
+      const e = s.profiles[name];
+      const keep = new Set(e?.keepEnv ?? []);
+      for (const id of tools)
+        for (const v of CREDENTIAL_ENV[id]) {
+          if (opts.auth === 'api-key') keep.add(v);
+          else keep.delete(v);
+        }
+      await writeProfileFile(root, name, 'keep-env', [...keep]);
+    }
+    if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
+  });
+  return { setup: done.setup, created, warnings, rehashed: done.rehashed };
 }
 
 /** The folders your normal setup uses, for warnings. */
 export function systemFolders(env: Env): Record<ToolId, string> {
   const home = homeFrom(env);
-  return { claude: path.join(home, '.claude'), codex: path.join(home, '.codex') };
+  return Object.fromEntries(TOOL_IDS.map((id) => [id, path.join(home, TOOLS[id].systemFolder)])) as Record<
+    ToolId,
+    string
+  >;
 }
 
 /**
@@ -126,8 +136,8 @@ export function systemFolders(env: Env): Record<ToolId, string> {
 export async function linkProfile(
   name: string,
   dirs: Partial<Record<ToolId, string>>,
-  opts: { root?: string; env?: Env; label?: string } = {},
-): Promise<{ setup: Setup; warnings: Warning[] }> {
+  opts: { root?: string; env?: Env; label?: string; rehash?: ChangeOptions['rehash'] } = {},
+): Promise<{ setup: Setup; warnings: Warning[]; rehashed?: RehashResult }> {
   assertProfileName(name);
   if (opts.label !== undefined) assertLabel(opts.label);
   const entries = Object.entries(dirs).filter((e): e is [ToolId, string] => e[1] !== undefined);
@@ -139,10 +149,10 @@ export async function linkProfile(
   const env = opts.env ?? process.env;
   const warnings: Warning[] = [];
   const sys = systemFolders(env);
-  const done = await change({ ...(opts.root && { root: opts.root }), env }, async (s) => {
+  const done = await change({ root: opts.root, env, rehash: opts.rehash }, async (s) => {
     const root = s.root;
     const reuse = await claimName(s, root, name);
-    const current = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+    const current = ownEntry(s, name);
     const plan: Array<[ToolId, string]> = [];
     for (const [id, dir] of entries) {
       const t = TOOLS[id];
@@ -220,23 +230,26 @@ export async function linkProfile(
     await ensureDir(profilesDir(root), 0o700);
     await ensureDir(pdir, 0o700);
     if (reuse) {
-      await fs.rm(path.join(pdir, 'held'), { force: true });
+      await writeProfileFile(root, name, 'held', undefined);
       warnings.push({
         code: 'reused-folder',
         message: `${pdir} was left by a removed profile; any folders still in it belong to "${name}" again`,
       });
     }
-    for (const [id, dir] of plan) {
-      const at = entryPath(root, name, id);
-      if (await lstatOrUndefined(at))
-        throw new AgentenvError('tool-exists', `profile "${name}" already has a ${TOOLS[id].bin} folder: ${at}`, {
-          exitCode: EXIT.usage,
-        });
-      await fs.symlink(dir, at);
-    }
+    for (const [id, dir] of plan) await fs.symlink(dir, entryPath(root, name, id));
     if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
   });
-  return { setup: done.setup, warnings };
+  return { setup: done.setup, warnings, rehashed: done.rehashed };
+}
+
+/** A JSON object's text as that object; undefined for anything else. */
+function parseObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const json: unknown = JSON.parse(text);
+    return isObject(json) ? json : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const CLAUDE_COPY = ['settings.json', 'CLAUDE.md', 'commands', 'skills', 'agents'];
@@ -248,14 +261,8 @@ const CLAUDE_COPY = ['settings.json', 'CLAUDE.md', 'commands', 'skills', 'agents
  * undefined when the text isn't a JSON object.
  */
 export function cleanClaudeSettings(text: string): { text: string; removed: string[] } | undefined {
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-  if (typeof json !== 'object' || json === null || Array.isArray(json)) return undefined;
-  const obj = json as Record<string, unknown>;
+  const obj = parseObject(text);
+  if (!obj) return undefined;
   const t = TOOLS.claude;
   const removed: string[] = [];
   for (const k of t.settingsCredentialKeys ?? []) {
@@ -265,17 +272,16 @@ export function cleanClaudeSettings(text: string): { text: string; removed: stri
     }
   }
   const envBlock = obj.env;
-  if (typeof envBlock === 'object' && envBlock !== null && !Array.isArray(envBlock)) {
+  if (isObject(envBlock)) {
     const drop = new Set([
       ...t.credentialEnv,
       ...t.alwaysUnset,
       ...t.flaggedEnv,
       ...TOOL_IDS.flatMap((id) => managedVars(TOOLS[id])),
     ]);
-    const e = envBlock as Record<string, unknown>;
-    for (const k of Object.keys(e)) {
+    for (const k of Object.keys(envBlock)) {
       if (drop.has(k)) {
-        delete e[k];
+        delete envBlock[k];
         removed.push(`env.${k}`);
       }
     }
@@ -325,19 +331,13 @@ export async function copyClaudeSetup(from: string, to: string): Promise<{ copie
 
 /** Names (never values) of credential settings in a Claude settings.json. */
 export function settingsCredentialFindings(text: string): string[] {
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return [];
-  }
-  if (typeof json !== 'object' || json === null) return [];
+  const obj = parseObject(text);
+  if (!obj) return [];
   const out: string[] = [];
-  const obj = json as Record<string, unknown>;
   const helpers = (TOOLS.claude.settingsCredentialKeys ?? []).filter((k) => obj[k] !== undefined);
   if (helpers.length) out.push(`sets ${helpers.join(', ')}, which can bring an API key or another login back`);
   const envBlock = obj.env;
-  if (typeof envBlock === 'object' && envBlock !== null) {
+  if (isObject(envBlock)) {
     const names = Object.keys(envBlock).filter((k) =>
       [...TOOLS.claude.credentialEnv, ...TOOLS.claude.alwaysUnset, ...TOOLS.claude.flaggedEnv].includes(k),
     );

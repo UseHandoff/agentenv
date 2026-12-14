@@ -1,6 +1,6 @@
 {
   "name": "agentenv",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "rbenv for AI agent accounts: pick which Claude Code or Codex account runs, per folder or per shell, without touching your normal setup.",
   "keywords": [
     "claude",
@@ -15,6 +15,12 @@
   ],
   "license": "MIT",
   "author": "The Handoff contributors",
+  "homepage": "https://github.com/UseHandoff/agentenv#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/UseHandoff/agentenv.git"
+  },
+  "bugs": "https://github.com/UseHandoff/agentenv/issues",
   "type": "module",
   "bin": {
     "agentenv": "dist/cli.js"
@@ -39,7 +45,8 @@
   },
   "packageManager": "pnpm@12.21.0",
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && node scripts/chmod-bin.js",
+    "build": "node scripts/clean-dist.js && tsc -p tsconfig.build.json && node scripts/chmod-bin.js",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",

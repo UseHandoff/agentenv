@@ -4,14 +4,14 @@ import fs from 'node:fs/promises';
 
 import { isExecutableFile, searchPath } from './bin.ts';
 import type { Warning } from './errors.ts';
-import { indexFolders, normFolder, type FolderKey } from './folders.ts';
+import { indexFolders, isProjectFolder, type FolderKey } from './folders.ts';
 import { ensureDir, readTextOrUndefined, writeFileAtomic } from './fsutil.ts';
 import { generateFishHook } from './gen/hook-fish.ts';
 import { generatePosixHook } from './gen/hook-posix.ts';
 import { buildShellModel, type ShellModel } from './gen/model.ts';
 import { bakedRealPath, generatedVersion, generateShim } from './gen/shim.ts';
 import { withLock } from './lock.ts';
-import { homeFrom, isInside, isShellSafePath } from './paths.ts';
+import { homeFrom, isShellSafePath } from './paths.ts';
 import type { Setup } from './setup-model.ts';
 import { ensureRoot, readLayout, realRoot } from './store.ts';
 import { TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
@@ -102,11 +102,10 @@ async function newerFile(file: string): Promise<string | undefined> {
  * folder the command runs in. Your home folder and its parents never count.
  */
 export async function projectFolders(setup: Setup, env: Env, cwd?: string): Promise<FolderKey[]> {
-  const home = normFolder(homeFrom(env));
+  const home = homeFrom(env);
   const keys = [...Object.keys(setup.trusted), ...Object.keys(setup.rules)];
   if (cwd) keys.push(cwd);
-  const all = await indexFolders(new Set(keys));
-  return all.filter((f) => f.spellings.every((s) => s !== '/' && !isInside(home, s)));
+  return (await indexFolders(new Set(keys))).filter((f) => isProjectFolder(f, home));
 }
 
 export function hookText(

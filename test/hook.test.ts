@@ -5,7 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 
 import { loadSetup } from '../src/setup.ts';
 
-import { CLI, fakeOutput, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
+import { agentenvOnPath, fakeOutput, firstFile, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 let acme: string;
@@ -14,14 +14,9 @@ let work: { claude: string; codex: string };
 let personal: string;
 let binDir: string;
 
-const exists = async (f: string) => !!(await fs.stat(f).catch(() => null));
-const find = async (names: string[]) => {
-  for (const n of names) if (await exists(n)) return n;
-  return undefined;
-};
-const ZSH = POSIX ? await find(['/bin/zsh', '/usr/bin/zsh']) : undefined;
-const BASH = POSIX ? await find(['/bin/bash', '/usr/bin/bash']) : undefined;
-const FISH = POSIX ? await find(['/usr/bin/fish', '/usr/local/bin/fish', '/opt/homebrew/bin/fish']) : undefined;
+const ZSH = await firstFile(['/bin/zsh', '/usr/bin/zsh']);
+const BASH = await firstFile(['/bin/bash', '/usr/bin/bash']);
+const FISH = await firstFile(['/usr/bin/fish', '/usr/local/bin/fish', '/opt/homebrew/bin/fish']);
 
 beforeAll(async () => {
   if (!POSIX) return;
@@ -29,10 +24,7 @@ beforeAll(async () => {
   acme = await sb.mkdir('home/Code/acme');
   plain = await sb.mkdir('home/Code/plain');
   // `agentenv` on PATH, as an install would provide.
-  binDir = await sb.mkdir('bin');
-  await fs.writeFile(path.join(binDir, 'agentenv'), `#!/bin/sh\nexec '${process.execPath}' '${CLI}' "$@"\n`, {
-    mode: 0o755,
-  });
+  binDir = await agentenvOnPath(sb);
   for (const args of [['init'], ['add', 'work', '--label', 'work'], ['add', 'personal', '--tools', 'claude']]) {
     const r = await sb.run(args);
     expect(r.code, r.stderr).toBe(0);
@@ -203,10 +195,7 @@ for (const [name, shellPath, prompt] of [
         side: await s.mkdir('home/Code/side'),
         noted: await s.mkdir('home/Code/noted'),
       };
-      bin = await s.mkdir('bin');
-      await fs.writeFile(path.join(bin, 'agentenv'), `#!/bin/sh\nexec '${process.execPath}' '${CLI}' "$@"\n`, {
-        mode: 0o755,
-      });
+      bin = await agentenvOnPath(s);
       for (const args of [['init'], ['add', 'work', '--label', 'work'], ['add', 'personal'], ['global', 'personal']]) {
         const r = await s.run(args);
         expect(r.code, r.stderr).toBe(0);

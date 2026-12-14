@@ -3,25 +3,20 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { findOnPath, isExecutableFile } from '../bin.ts';
-import { envFor } from '../env.ts';
+import { envFor, type EnvPlan } from '../env.ts';
 import { AgentenvError, EXIT } from '../errors.ts';
 import { isValidName, SYSTEM } from '../paths.ts';
 import { shimsDir, shimTarget } from '../rehash.ts';
-import { describeSource, HAND_SET, isHandSet, resolveProfile, type Resolution } from '../resolve.ts';
+import { describeSource, HAND_SET, isHandSet, resolveProfile, speaksFor, type Resolution } from '../resolve.ts';
 import { checkRunnable, replaceProcess } from '../run.ts';
-import { entryFor, type Setup } from '../setup-model.ts';
-import { realRoot } from '../store.ts';
+import { entryFor, toolNotInProfile, unknownProfile, type Setup } from '../setup-model.ts';
 import { isToolId, toolForBin, TOOLS, type ToolId } from '../tools.ts';
-import { debug, load, note, printWarnings, usage, type Ctx } from './context.ts';
-
-async function skipDirs(ctx: Ctx): Promise<string[]> {
-  return [shimsDir(ctx.root), shimsDir(await realRoot(ctx.root))];
-}
+import { debug, load, note, parse, printWarnings, usage, type Ctx } from './context.ts';
 
 /** The binary to run for a tool: the one its shim runs, else the first on PATH outside the shims. */
 export async function toolBinary(ctx: Ctx, id: ToolId): Promise<string | undefined> {
   return (
-    (await shimTarget(ctx.root, id)) ?? (await findOnPath(TOOLS[id].bin, ctx.env, { skipDirs: await skipDirs(ctx) }))
+    (await shimTarget(ctx.root, id)) ?? (await findOnPath(TOOLS[id].bin, ctx.env, { skipDirs: [shimsDir(ctx.root)] }))
   );
 }
 
@@ -34,17 +29,7 @@ async function pick(
 ): Promise<Resolution> {
   if (profile !== undefined) {
     if (!isValidName(profile)) throw usage(`invalid profile name "${profile}"`, ctx.command);
-    if (
-      tool &&
-      profile !== SYSTEM &&
-      Object.hasOwn(setup.profiles, profile) &&
-      entryFor(setup, profile) &&
-      !entryFor(setup, profile)?.tools[tool]
-    )
-      throw new AgentenvError('tool-not-in-profile', `profile "${profile}" has no ${TOOLS[tool].bin} folder`, {
-        exitCode: EXIT.toolNotInProfile,
-        hint: `run: agentenv add ${profile} --tools ${tool}, or: agentenv link ${profile} --${tool} <folder>`,
-      });
+    if (tool && !speaksFor(setup, profile, tool)) throw toolNotInProfile(profile, tool);
     return resolveProfile(ctx.cwd, { env: { ...ctx.env, AGENTENV_PROFILE: profile }, root: ctx.root, setup });
   }
   const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, ...(tool ? { tool } : {}) });
@@ -57,6 +42,19 @@ async function pick(
   return res;
 }
 
+/** The environment for what was picked. Like the shims, AGENTENV_PROFILE keeps the first choice for nested runs. */
+async function planFor(ctx: Ctx, setup: Setup, res: Resolution, tools: ToolId[]): Promise<EnvPlan> {
+  const plan = await envFor(res.profile, tools, { base: ctx.env, root: ctx.root, setup });
+  const first = res.passedOver?.[0]?.profile;
+  if (first !== undefined) {
+    plan.env.AGENTENV_PROFILE = first;
+    // Not marked as agentenv's: a nested run of this tool then keeps this folder, wherever it starts.
+    if (ctx.env.AGENTENV_ACTIVE) plan.env.AGENTENV_ACTIVE = ctx.env.AGENTENV_ACTIVE;
+    else delete plan.env.AGENTENV_ACTIVE;
+  }
+  return plan;
+}
+
 function checkResolution(ctx: Ctx, res: Resolution): void {
   // An unknown profile is the error below; don't print it twice.
   printWarnings(
@@ -64,10 +62,7 @@ function checkResolution(ctx: Ctx, res: Resolution): void {
     res.warnings.filter((w) => w.code !== 'unknown-profile'),
   );
   if (!res.known) {
-    throw new AgentenvError('unknown-profile', `unknown profile "${res.profile}" (${describeSource(res.source)})`, {
-      exitCode: EXIT.unknownProfile,
-      hint: 'see: agentenv profiles',
-    });
+    throw unknownProfile(res.profile, describeSource(res.source));
   }
   if (res.blocked) {
     throw new AgentenvError('blocked', 'not starting: the label-mismatch setting is "block"', {
@@ -108,9 +103,7 @@ export async function hookScripts(ctx: Ctx, command: string): Promise<string[]> 
  */
 export async function runHooks(ctx: Ctx, command: string, vars: Record<string, string>): Promise<void> {
   for (const file of await hookScripts(ctx, command)) {
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(ctx.env)) if (v !== undefined) env[k] = v;
-    Object.assign(env, { AGENTENV_ROOT: ctx.root }, vars);
+    const env = { ...ctx.env, AGENTENV_ROOT: ctx.root, ...vars };
     const code = await new Promise<number>((resolve) => {
       const child = spawn(file, [], { stdio: ['ignore', 'inherit', 'inherit'], env, cwd: ctx.physicalCwd });
       child.on('error', () => resolve(126));
@@ -156,7 +149,7 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
     const known = toolForBin(command);
     file = known
       ? await toolBinary(ctx, known.id)
-      : await findOnPath(command, ctx.env, { skipDirs: await skipDirs(ctx) });
+      : await findOnPath(command, ctx.env, { skipDirs: [shimsDir(ctx.root)] });
     if (!file) {
       throw new AgentenvError('not-found', `${command}: command not found on PATH (outside the agentenv shims)`, {
         exitCode: EXIT.notFound,
@@ -166,7 +159,6 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
   const binName = (f: string) => path.basename(f).replace(/\.(exe|cmd|bat)$/i, '');
   const tool = (toolForBin(binName(command)) ?? toolForBin(binName(file)))?.id;
   const res = await pick(ctx, setup, profile, tool);
-  const roots = [ctx.root, await realRoot(ctx.root)];
   let env: Record<string, string>;
   if (res.source.kind === 'hand-set') {
     // Like the shims: a hand-set folder variable is used as-is.
@@ -179,14 +171,10 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
     else {
       const e = entryFor(setup, res.profile);
       tools = (Object.keys(e?.tools ?? {}) as ToolId[]).filter(
-        (id) =>
-          res.source.kind === 'env' || !setup.settings.respectHandSetEnv || !isHandSet(setup, id, ctx.env, { roots }),
+        (id) => res.source.kind === 'env' || !setup.settings.respectHandSetEnv || !isHandSet(setup, id, ctx.env),
       );
     }
-    const plan = await envFor(res.profile, tools, { base: ctx.env, root: ctx.root, setup });
-    printWarnings(ctx, plan.warnings);
-    env = plan.env;
-    if (res.passedOver?.length) env.AGENTENV_PROFILE = res.passedOver[0]?.profile ?? res.profile;
+    env = (await planFor(ctx, setup, res, tools)).env;
   }
   await checkRunnable(file);
   await runHooks(ctx, 'exec', {
@@ -199,17 +187,10 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
 
 /** `agentenv login <tool> [--profile N]`: the tool's own sign-in, inside the profile. */
 export async function cmdLogin(ctx: Ctx, args: string[]): Promise<number> {
-  let profile: string | undefined;
-  const positionals: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i] ?? '';
-    if (a === '--profile' || a === '-p') profile = args[++i];
-    else if (a.startsWith('--profile=')) profile = a.slice('--profile='.length);
-    else if (a.startsWith('-')) throw usage(`unknown option ${a} for "login"`, ctx.command);
-    else positionals.push(a);
-  }
+  const { values, positionals } = parse(ctx, args, { profile: { type: 'string', short: 'p' } }, 1);
+  const { profile } = values;
   const id = positionals[0];
-  if (!id || !isToolId(id) || positionals.length > 1) throw usage('give the tool: claude or codex', ctx.command);
+  if (!id || !isToolId(id)) throw usage('give the tool: claude or codex', ctx.command);
   const t = TOOLS[id];
   const { setup } = await load(ctx);
   const res = await pick(ctx, setup, profile, id);
@@ -227,8 +208,7 @@ export async function cmdLogin(ctx: Ctx, args: string[]): Promise<number> {
   const real = await toolBinary(ctx, id);
   if (!real)
     throw new AgentenvError('not-found', `${t.bin} is not installed (not found on PATH)`, { exitCode: EXIT.notFound });
-  const plan = await envFor(res.profile, id, { base: ctx.env, root: ctx.root, setup });
-  printWarnings(ctx, plan.warnings);
+  const plan = await planFor(ctx, setup, res, [id]);
   const label = entryFor(setup, res.profile)?.label;
   ctx.err(
     `agentenv: signing in to ${t.name} for profile "${res.profile}"${label ? ` (${label})` : ''}, folder ${plan.set[t.homeVar] ?? ''}`,

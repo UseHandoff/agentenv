@@ -229,7 +229,7 @@ describe('library: createProfile and envFor', () => {
     expect(await fs.readFile(path.join(codex, 'config.toml'), 'utf8')).toMatch(/profile "work"/);
     if (POSIX) expect((await fs.stat(codex)).mode & 0o777).toBe(0o700);
     const plan = await envFor('work', 'codex', { base: { PATH: '/bin', OPENAI_API_KEY: 'k' }, root: sb.root });
-    expect(plan.env).toEqual({ PATH: '/bin', CODEX_HOME: codex, AGENTENV_PROFILE: 'work' });
+    expect(plan.env).toEqual({ PATH: '/bin', CODEX_HOME: codex, AGENTENV_ACTIVE: 'work', AGENTENV_PROFILE: 'work' });
   });
 
   it('sets auth on the created tools it is given (keep-env), and envFor can leave the profile name out', async () => {

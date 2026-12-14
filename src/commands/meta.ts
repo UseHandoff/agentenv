@@ -7,8 +7,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { isExecutableFile, pathEntries } from '../bin.ts';
+import { isProjectFolder } from '../folders.ts';
 import { readTextOrUndefined, realpathOrSelf } from '../fsutil.ts';
-import { isInside } from '../paths.ts';
+import { homeFrom, isInside } from '../paths.ts';
 import { listProfiles } from '../setup.ts';
 import { readLayout } from '../store.ts';
 import { TOOL_IDS } from '../tools.ts';
@@ -23,15 +24,18 @@ export function builtins(): string[] {
 /** Shell-changing built-ins: the hook's `agentenv` function handles them. */
 const SH_BUILTINS = ['shell'];
 
-/** Every plugin command found, name -> file: `<root>/plugins/<p>/bin` first, then PATH (absolute entries outside the current folder). */
+/** Every plugin command found, name -> file: `<root>/plugins/<p>/bin` first, then PATH (absolute entries, and none inside the project folder you are in). */
 export async function plugins(ctx: Ctx): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   const dirs: string[] = [];
   const pdir = path.join(ctx.root, 'plugins');
   for (const p of (await fs.readdir(pdir).catch(() => [] as string[])).sort()) dirs.push(path.join(pdir, p, 'bin'));
   const cwdReal = await realpathOrSelf(ctx.physicalCwd);
+  const here = { key: ctx.physicalCwd, spellings: [ctx.physicalCwd, cwdReal], ci: false };
+  const home = homeFrom(ctx.env);
+  const inProject = isProjectFolder(here, home) && isProjectFolder(here, await realpathOrSelf(home));
   for (const d of pathEntries(ctx.env.PATH)) {
-    if (isInside(d, ctx.physicalCwd) || isInside(await realpathOrSelf(d), cwdReal)) continue;
+    if (inProject && (isInside(d, ctx.physicalCwd) || isInside(await realpathOrSelf(d), cwdReal))) continue;
     dirs.push(d);
   }
   for (const d of dirs) {
@@ -59,10 +63,7 @@ async function pluginInfo(file: string): Promise<{ summary?: string; usage?: str
 
 /** Runs a plugin with AGENTENV_ROOT (and AGENTENV_DIR, the folder you're in) and waits for it. */
 export async function runPlugin(ctx: Ctx, file: string, args: readonly string[], o: { capture?: boolean } = {}) {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(ctx.env)) if (v !== undefined) env[k] = v;
-  env.AGENTENV_ROOT = ctx.root;
-  if (!env.AGENTENV_DIR) env.AGENTENV_DIR = ctx.cwd;
+  const env = { ...ctx.env, AGENTENV_ROOT: ctx.root, AGENTENV_DIR: ctx.env.AGENTENV_DIR || ctx.cwd };
   return new Promise<{ code: number; stdout: string }>((resolve) => {
     const child = spawn(file, [...args], {
       stdio: ['inherit', o.capture ? 'pipe' : 'inherit', 'inherit'],

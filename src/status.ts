@@ -21,7 +21,6 @@ export function runCapture(
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
-    let settled = false;
     const child = spawn(file, [...args], {
       env,
       cwd: opts.cwd,
@@ -31,13 +30,9 @@ export function runCapture(
     child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout = stdout.length < 1e6 ? stdout + d : stdout));
     child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr = stderr.length < 1e6 ? stderr + d : stderr));
     child.on('error', (e) => {
-      if (settled) return;
-      settled = true;
       resolve({ code: null, stdout, stderr, error: e.message });
     });
     child.on('close', (code, signal) => {
-      if (settled) return;
-      settled = true;
       resolve(signal ? { code, stdout, stderr, error: `stopped by ${signal}` } : { code, stdout, stderr });
     });
   });

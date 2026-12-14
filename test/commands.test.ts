@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { fakeOutput, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
+import { fakeOutput, POSIX, runOk, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 /**
  * The commands ported from rbenv (L30): profiles and other names, link, prefix, root, shims, whence, the profile-*
@@ -19,11 +19,7 @@ beforeEach(async () => {
 });
 afterEach(() => sb.cleanup());
 
-async function ok(args: string[], opts: { cwd?: string; env?: Record<string, string | undefined> } = {}) {
-  const r = await sb.run(args, opts);
-  expect(r.code, `agentenv ${args.join(' ')}\n${r.stdout}\n${r.stderr}`).toBe(0);
-  return r;
-}
+const ok = (args: string[], opts?: Parameters<typeof runOk>[2]) => runOk(sb, args, opts);
 
 describe.skipIf(!POSIX)('profiles, link, prefix, whence', () => {
   beforeEach(async () => {

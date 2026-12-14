@@ -5,8 +5,8 @@ import { AgentenvError, EXIT, type Warning } from './errors.ts';
 import { indexFolders, keysAt, walkSteps } from './folders.ts';
 import { SYSTEM } from './paths.ts';
 import { readPin } from './pin.ts';
-import { entryFor, type Setup } from './setup-model.ts';
-import { readLayout, realRoot, rootFrom, ROOT_FILES } from './store.ts';
+import { entryFor, isKnown, type Setup } from './setup-model.ts';
+import { readLayout, rootFrom, ROOT_FILES } from './store.ts';
 import { TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 
@@ -50,26 +50,23 @@ export interface Resolution {
 export const HAND_SET = '(hand-set)';
 
 /**
- * True when the tool's folder variable is set, non-empty, and not a value agentenv's hook exported.
- * The hook marks its exports with AGENTENV_ACTIVE; with that marker, a value is agentenv's own when
+ * True when the tool's folder variable is set, non-empty, and not a value agentenv exported.
+ * The hook, the shims and `exec` mark their exports with AGENTENV_ACTIVE; with that marker, a value is agentenv's own when
  * it is the active profile's folder, or any folder under `<root>/profiles/` (so a value exported
- * before a `rename` or `remove` still counts as agentenv's). `roots`: the agentenv root, spelled
- * as configured and with symlinks resolved.
+ * before a `rename` or `remove` still counts as agentenv's). `roots`: the spellings of the agentenv
+ * root (default: the setup's own, as configured and with symlinks resolved). With AGENTENV_PROFILE=system a folder
+ * under `profiles/` is never yours, marked or not.
  */
 export function isHandSet(setup: Setup, tool: ToolId, env: Env, opts: { roots?: readonly string[] } = {}): boolean {
   const value = env[TOOLS[tool].homeVar];
   if (value === undefined || value === '') return false;
   const active = env.AGENTENV_ACTIVE;
-  if (active) {
-    if (entryFor(setup, active)?.tools[tool]?.dir === value) return false;
-    for (const r of opts.roots ?? []) if (value.startsWith(path.join(r, 'profiles') + path.sep)) return false;
+  if (active && entryFor(setup, active)?.tools[tool]?.dir === value) return false;
+  if (active || env.AGENTENV_PROFILE === SYSTEM) {
+    for (const r of opts.roots ?? [setup.root, setup.realRoot])
+      if (value.startsWith(path.join(r, 'profiles') + path.sep)) return false;
   }
   return true;
-}
-
-/** True for `system` and for every name in `profiles/` (aliases and broken entries too). */
-export function isKnown(setup: Setup, name: string): boolean {
-  return name === SYSTEM || Object.hasOwn(setup.profiles, name);
 }
 
 /**
@@ -119,9 +116,7 @@ export async function resolveProfile(
 ): Promise<Resolution> {
   const env = opts.env ?? process.env;
   const root = rootFrom({ root: opts.root, env });
-  const rr = await realRoot(root);
   const setup = opts.setup ?? (await readLayout(root));
-  const roots = [...new Set([root, rr])];
   const abs = await startDir(dir, env);
   const warnings: Warning[] = [];
   const passedOver: Array<{ profile: string; source: Source }> = [];
@@ -137,8 +132,7 @@ export async function resolveProfile(
     return false;
   };
 
-  const handSet =
-    opts.tool !== undefined && setup.settings.respectHandSetEnv && isHandSet(setup, opts.tool, env, { roots });
+  const handSet = opts.tool !== undefined && setup.settings.respectHandSetEnv && isHandSet(setup, opts.tool, env);
   const fromEnv = env.AGENTENV_PROFILE;
   const steps = await walkSteps(abs);
   const cache = new Map<string, boolean>();

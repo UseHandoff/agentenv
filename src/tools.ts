@@ -5,15 +5,14 @@
 
 export type ToolId = 'claude' | 'codex';
 
+/** The Console folder's name in a profile (ANTHROPIC_CONFIG_DIR). */
+export const CONSOLE_FOLDER = 'anthropic';
+
 export interface OptionalVar {
   /** Variable to set, e.g. ANTHROPIC_CONFIG_DIR. */
   name: string;
   /** Profile subfolder it points at, e.g. "anthropic". */
   folder: string;
-  /** Per-tool option in config.json that turns it on, e.g. "isolateConsoleProfiles". */
-  option: 'isolateConsoleProfiles';
-  /** Per-tool key in config.json that stores the folder once chosen, so `rename` never moves it. */
-  dirKey: 'consoleDir';
 }
 
 export interface ToolDef {
@@ -26,6 +25,8 @@ export interface ToolDef {
   homeVar: string;
   /** Profile subfolder for created profiles. */
   folder: string;
+  /** The tool's own folder in your home (and its settings folder in a project): agentenv never writes there. */
+  systemFolder: string;
   /** Files written once into newly created (never adopted) folders. `{{profile}}` is replaced. */
   seed?: Readonly<Record<string, string>>;
   optionalVars?: readonly OptionalVar[];
@@ -40,8 +41,6 @@ export interface ToolDef {
   flaggedEnv: readonly string[];
   /** Keys in the tool's settings file that a one-time copy (`add --copy-from`) leaves out. */
   settingsCredentialKeys?: readonly string[];
-  /** Always set for non-system profiles. */
-  forceEnv?: Readonly<Record<string, string>>;
   versionArgs: readonly string[];
   status?: { args: readonly string[]; parser: 'claude-auth-json' | 'codex-login-text' };
   login?: { args: readonly string[] };
@@ -68,9 +67,8 @@ const claude: ToolDef = {
   bin: 'claude',
   homeVar: 'CLAUDE_CONFIG_DIR',
   folder: 'claude',
-  optionalVars: [
-    { name: 'ANTHROPIC_CONFIG_DIR', folder: 'anthropic', option: 'isolateConsoleProfiles', dirKey: 'consoleDir' },
-  ],
+  systemFolder: '.claude',
+  optionalVars: [{ name: 'ANTHROPIC_CONFIG_DIR', folder: CONSOLE_FOLDER }],
   // Checked against Claude Code 2.1.325: its own credential list, its provider table and its
   // token file-descriptor variables (test/unit.test.ts keeps the reviewed list).
   credentialEnv: [
@@ -135,6 +133,7 @@ const codex: ToolDef = {
   bin: 'codex',
   homeVar: 'CODEX_HOME',
   folder: 'codex',
+  systemFolder: '.codex',
   seed: { 'config.toml': CODEX_CONFIG_SEED },
   // Checked against codex-cli 0.169.0.
   credentialEnv: [
@@ -164,6 +163,12 @@ function deepFreeze<T>(value: T): T {
 export const TOOLS: Readonly<Record<ToolId, ToolDef>> = deepFreeze({ claude, codex });
 
 export const TOOL_IDS: readonly ToolId[] = Object.freeze(['claude', 'codex'] as ToolId[]);
+
+/** The entries a profile folder can hold: `claude`, `codex`, `anthropic`. */
+export const ENTRY_FOLDERS: readonly string[] = Object.freeze([
+  ...TOOL_IDS.map((id) => TOOLS[id].folder),
+  CONSOLE_FOLDER,
+]);
 
 /** Credential variables per tool, for apps that run the tools themselves and keep the same strip list. */
 export const CREDENTIAL_ENV: Readonly<Record<ToolId, readonly string[]>> = Object.freeze({

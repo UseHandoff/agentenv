@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { keychainNames } from '../src/keychain.ts';
 import { loadSetup } from '../src/setup.ts';
-import { fakeOutput, fingerprint, diffFingerprints, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
+import { shellQuote } from '../src/text.ts';
+import { fakeOutput, fingerprint, diffFingerprints, POSIX, runOk, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 let acme: string;
@@ -16,11 +17,7 @@ beforeEach(async () => {
 });
 afterEach(() => sb.cleanup());
 
-async function ok(args: string[], opts: { cwd?: string; env?: Record<string, string | undefined> } = {}) {
-  const r = await sb.run(args, opts);
-  expect(r.code, `agentenv ${args.join(' ')}\n${r.stdout}\n${r.stderr}`).toBe(0);
-  return r;
-}
+const ok = (args: string[], opts?: Parameters<typeof runOk>[2]) => runOk(sb, args, opts);
 
 /** The setup as agentenv reads it, as plain JSON (tests poke at it freely). */
 async function config() {
@@ -30,7 +27,7 @@ async function config() {
 describe.skipIf(!POSIX)('setup commands', () => {
   it('init creates the root (0700), config, shims and hooks, prints the startup lines, and is safe to re-run', async () => {
     const r = await ok(['init']);
-    expect(r.stdout).toContain('source "$HOME/.agentenv/shell/agentenv.zsh"');
+    expect(r.stdout).toContain('[ -f "$HOME/.agentenv/shell/agentenv.zsh" ] && . "$HOME/.agentenv/shell/agentenv.zsh"');
     expect(r.stdout).toContain('let agentenv add it for your shell: agentenv init zsh');
     if (POSIX) {
       expect((await fs.stat(sb.root)).mode & 0o777).toBe(0o700);
@@ -129,7 +126,9 @@ describe.skipIf(!POSIX)('setup commands', () => {
     expect((await ok(['init'], { env: { SHELL: '/bin/zsh' } })).stdout).toContain('already loads agentenv');
     const print = await ok(['init', '--print'], { env: { SHELL: '/bin/bash' } });
     expect(print.stdout).toContain(process.platform === 'darwin' ? '~/.bash_profile' : '~/.bashrc');
-    expect(print.stdout).toContain('source "$HOME/.agentenv/shell/agentenv.bash"');
+    expect(print.stdout).toContain(
+      '[ -f "$HOME/.agentenv/shell/agentenv.bash" ] && . "$HOME/.agentenv/shell/agentenv.bash"',
+    );
     await expect(fs.access(path.join(sb.home, '.bashrc'))).rejects.toThrow();
     expect((await ok(['init', '--remove'], { env: { SHELL: '/bin/zsh' } })).stdout).toContain('Took');
     expect(await fs.readFile(path.join(sb.home, '.zshrc'), 'utf8')).toBe('');
@@ -180,7 +179,7 @@ describe.skipIf(!POSIX)('setup commands', () => {
     for (const root of [path.join(sb.home, '.claude', 'agentenv'), path.join(sb.home, '.codex-work', 'x')]) {
       const r = await sb.run(['init'], { env: { AGENTENV_ROOT: root } });
       expect(r.code).toBe(2);
-      expect(r.stderr).toMatch(/AGENTENV_ROOT can't be .*part of your (Claude Code|Codex) setup/);
+      expect(r.stderr).toMatch(/AGENTENV_ROOT can't be .*part of your (Claude Code|Codex CLI) setup/);
       await expect(fs.access(root)).rejects.toThrow();
     }
     const quoted = path.join(sb.home, "it's");
@@ -311,7 +310,7 @@ describe.skipIf(!POSIX)('choosing', () => {
     const dirs = (await config()).profiles.work.tools;
     const rn = await ok(['rename', 'work', 'job']);
     expect(rn.stdout).toContain(`updated ${acme}/.agentenv`);
-    expect(rn.stdout).toContain(`cd ${noted} && agentenv local job`);
+    expect(rn.stdout).toContain(`cd ${shellQuote(noted)} && agentenv local job`);
     expect(await fs.readFile(path.join(acme, '.agentenv'), 'utf8')).toBe('job\n');
     expect((await ok(['current'], { cwd: acme })).stdout.trim()).toBe(`job (set by ${acme}/.agentenv)`);
     let cfg = await config();
@@ -322,7 +321,7 @@ describe.skipIf(!POSIX)('choosing', () => {
 
     const rm = await ok(['remove', 'job']);
     expect(rm.stdout).toContain('Nothing of yours was deleted');
-    expect(rm.stdout).toContain(`rm -rf ${dirs.claude.dir}`);
+    expect(rm.stdout).toContain(`rm -rf ${shellQuote(dirs.claude.dir)}`);
     // Linked folders are yours: no delete commands for them.
     const mine = await sb.mkdir('home/.claude-old');
     await ok(['link', 'old', '--claude', mine]);

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { AgentenvError, EXIT } from './errors.ts';
+import { TOOL_IDS, TOOLS } from './tools.ts';
 import type { Env } from './types.ts';
 
 /** Profile names and labels: safe in file names, shell code and case patterns. */
@@ -74,12 +75,15 @@ export function toolFolderReason(dir: string, home: string): string | undefined 
   const rel = path.relative(home, dir);
   if (rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)) {
     const first = rel.split(/[\\/]/)[0] ?? '';
-    if (first.startsWith('.claude')) return `it is inside ~/${first}, part of your Claude Code setup`;
-    if (first.startsWith('.codex')) return `it is inside ~/${first}, part of your Codex setup`;
+    for (const id of TOOL_IDS)
+      if (first.startsWith(TOOLS[id].systemFolder))
+        return `it is inside ~/${first}, part of your ${TOOLS[id].name} setup`;
   }
   const parts = dir.split(/[\\/]/);
-  if (parts.includes('.claude')) return "it is inside a .claude folder (a project's Claude Code settings)";
-  if (parts.includes('.codex')) return "it is inside a .codex folder (a project's Codex settings)";
+  for (const id of TOOL_IDS) {
+    const { systemFolder, name } = TOOLS[id];
+    if (parts.includes(systemFolder)) return `it is inside a ${systemFolder} folder (a project's ${name} settings)`;
+  }
   return undefined;
 }
 

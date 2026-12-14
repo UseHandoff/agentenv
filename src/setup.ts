@@ -7,15 +7,24 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { change } from './change.ts';
+import { change, type ChangeOptions } from './change.ts';
 import { AgentenvError, EXIT } from './errors.ts';
-import { sameFolderKeys } from './folders.ts';
+import { indexFolders, sameFolderKeysIn } from './folders.ts';
 import { lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.ts';
 import { assertProfileName, isInside } from './paths.ts';
 import { readPin } from './pin.ts';
-import { entryFor, keptCredentials, type ProfileEntry, type Setup, type ToolFolder } from './setup-model.ts';
-import { CONSOLE_FOLDER, entryPath, layoutOf, profilePath, readLayout, rootFrom, writeProfileFile } from './store.ts';
-import { TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import type { RehashResult } from './rehash.ts';
+import {
+  entryFor,
+  keptCredentials,
+  ownEntry,
+  unknownProfile,
+  type ProfileEntry,
+  type Setup,
+  type ToolFolder,
+} from './setup-model.ts';
+import { entryPath, layoutOf, profilePath, readLayout, rootFrom, writeProfileFile } from './store.ts';
+import { ENTRY_FOLDERS, TOOL_IDS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 
 export type { EntryKind, MigrationReport, ProfileEntry, Setup, ToolFolder } from './setup-model.ts';
@@ -29,11 +38,12 @@ interface RootOptions {
   env?: Env;
 }
 
-function unknownProfile(name: string): AgentenvError {
-  return new AgentenvError('unknown-profile', `unknown profile "${name}"`, {
-    exitCode: EXIT.unknownProfile,
-    hint: 'see: agentenv profiles',
-  });
+/** What every call that changes something returns. */
+interface ChangeResult {
+  /** Your setup after the change. */
+  setup: Setup;
+  /** The shims' regeneration, when there was one. */
+  rehashed?: RehashResult;
 }
 
 /**
@@ -81,10 +91,10 @@ export function keepsCredentials(s: Setup, profile: string, tool: ToolId): boole
 export async function unlinkTool(
   name: string,
   tool: ToolId,
-  o: RootOptions & { expect: string },
-): Promise<{ removed: boolean; why?: 'unknown' | 'real-folder' | 'not-expected'; setup: Setup }> {
+  o: ChangeOptions & { expect: string },
+): Promise<ChangeResult & { removed: boolean; why?: 'unknown' | 'real-folder' | 'not-expected' }> {
   const done = await change(o, async (s) => {
-    const e = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+    const e = ownEntry(s, name);
     if (!e || e.aliasOf !== undefined) return 'unknown' as const;
     // A broken entry can be a link at the profile itself: what it points at isn't this profile's.
     if ((await lstatOrUndefined(profilePath(s.root, name)))?.isSymbolicLink()) return 'unknown' as const;
@@ -98,9 +108,8 @@ export async function unlinkTool(
     if ((await fs.readdir(pdir)).length === 0) await fs.rmdir(pdir);
     return undefined;
   });
-  return done.value === undefined
-    ? { removed: true, setup: done.setup }
-    : { removed: false, why: done.value, setup: done.setup };
+  const { value: why, setup, rehashed } = done;
+  return { removed: why === undefined, ...(why !== undefined && { why }), setup, rehashed };
 }
 
 /** Everything that names a profile, for the caller to decide with (nothing here decides what may go). */
@@ -121,7 +130,7 @@ export function namedBy(
   aliases: string[];
   global: boolean;
 } {
-  const e = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+  const e = ownEntry(s, name);
   return {
     otherEntries: e ? TOOL_IDS.filter((id) => e.tools[id] !== undefined) : [],
     console: e?.console !== undefined,
@@ -155,9 +164,6 @@ async function dropName(root: string, name: string): Promise<void> {
   else if (st?.isDirectory()) await writeProfileFile(root, name, 'held', '');
 }
 
-/** The entries a profile folder holds: `claude`, `codex`, `anthropic`. */
-const ENTRY_NAMES = [...TOOL_IDS.map((id) => TOOLS[id].folder), CONSOLE_FOLDER];
-
 /**
  * Removes a profile: its links, `label` and `keep-env`, the other names that stand for it, its approvals, its rules,
  * and the global profile if it names it. Its real folders stay on disk, with any sign-in in them: the profile folder
@@ -165,19 +171,20 @@ const ENTRY_NAMES = [...TOOL_IDS.map((id) => TOOLS[id].folder), CONSOLE_FOLDER];
  */
 export async function removeProfile(
   name: string,
-  o: RootOptions = {},
-): Promise<{
-  setup: Setup;
-  kept: string[];
-  removedRules: string[];
-  wasGlobal: boolean;
-  /** Folders whose approved `.agentenv` named it: those files are ignored now. */
-  removedApprovals: string[];
-  /** The profile as it was. */
-  removed: ProfileEntry;
-}> {
+  o: ChangeOptions = {},
+): Promise<
+  ChangeResult & {
+    kept: string[];
+    removedRules: string[];
+    wasGlobal: boolean;
+    /** Folders whose approved `.agentenv` named it: those files are ignored now. */
+    removedApprovals: string[];
+    /** The profile as it was. */
+    removed: ProfileEntry;
+  }
+> {
   const done = await change(o, async (s) => {
-    const removed = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+    const removed = ownEntry(s, name);
     if (!removed) throw unknownProfile(name);
     const root = s.root;
     const kept: string[] = [];
@@ -194,7 +201,7 @@ export async function removeProfile(
       const st = await lstatOrUndefined(pdir);
       if (st?.isSymbolicLink()) await fs.unlink(pdir);
       else if (st?.isDirectory()) {
-        for (const entry of ENTRY_NAMES) {
+        for (const entry of ENTRY_FOLDERS) {
           const at = path.join(pdir, entry);
           const e = await lstatOrUndefined(at);
           if (e?.isSymbolicLink()) {
@@ -215,6 +222,7 @@ export async function removeProfile(
   const v = done.value;
   return {
     setup: done.setup,
+    rehashed: done.rehashed,
     kept: v.kept,
     removedRules: v.dropped.rules,
     wasGlobal: v.dropped.global,
@@ -233,11 +241,11 @@ export async function removeProfile(
 export async function renameProfile(
   from: string,
   to: string,
-  o: RootOptions & { alias?: boolean } = {},
-): Promise<{ setup: Setup; rewritten: string[]; left: string[] }> {
+  o: ChangeOptions & { alias?: boolean } = {},
+): Promise<ChangeResult & { rewritten: string[]; left: string[] }> {
   assertProfileName(to);
   const done = await change(o, async (s) => {
-    const e = Object.hasOwn(s.profiles, from) ? s.profiles[from] : undefined;
+    const e = ownEntry(s, from);
     if (!e) throw unknownProfile(from);
     const root = s.root;
     if ((await lstatOrUndefined(profilePath(root, to))) || Object.hasOwn(s.profiles, to))
@@ -252,18 +260,16 @@ export async function renameProfile(
       });
     if (e.aliasOf !== undefined) {
       await fs.symlink(e.aliasOf, pto);
-      await dropName(root, from);
+      if (o.alias === false) await dropName(root, from);
     } else {
       await fs.mkdir(pto, { mode: 0o700 });
-      let hasReal = false;
-      for (const entry of ENTRY_NAMES) {
+      for (const entry of ENTRY_FOLDERS) {
         const at = path.join(pfrom, entry);
         const st = await lstatOrUndefined(at);
         if (st?.isSymbolicLink()) {
           await fs.symlink(await fs.readlink(at), path.join(pto, entry));
           await fs.unlink(at);
         } else if (st?.isDirectory()) {
-          hasReal = true;
           await fs.symlink(path.join(s.realRoot, 'profiles', from, entry), path.join(pto, entry));
         }
       }
@@ -274,20 +280,18 @@ export async function renameProfile(
           await fs.rm(path.join(pfrom, f), { force: true });
         }
       }
-      if (hasReal) await writeProfileFile(root, from, 'held', o.alias === false ? '' : to);
+      // What is left in it are its real folders (and anything of yours): then it is held, else it is an alias.
+      if ((await fs.readdir(pfrom)).length) await writeProfileFile(root, from, 'held', o.alias === false ? '' : to);
       else {
-        if ((await fs.readdir(pfrom)).length === 0) await fs.rmdir(pfrom);
-        else await writeProfileFile(root, from, 'held', o.alias === false ? '' : to);
-        if (o.alias !== false && !(await lstatOrUndefined(pfrom))) await fs.symlink(to, pfrom);
+        await fs.rmdir(pfrom);
+        if (o.alias !== false) await fs.symlink(to, pfrom);
       }
       for (const a of Object.values(s.profiles)) {
-        if (a.aliasOf !== from || a.name === from) continue;
+        if (a.aliasOf !== from) continue;
         const ap = profilePath(root, a.name);
-        const st = await lstatOrUndefined(ap);
-        if (st?.isSymbolicLink()) {
-          await fs.unlink(ap);
-          await fs.symlink(to, ap);
-        } else if (st?.isDirectory()) await writeProfileFile(root, a.name, 'held', to);
+        if (!(await lstatOrUndefined(ap))?.isSymbolicLink()) continue; // a held folder: below
+        await fs.unlink(ap);
+        await fs.symlink(to, ap);
       }
       for (const held of Object.values(layoutOf(s)?.held ?? {}))
         if (held.for === from && held.name !== from) await writeProfileFile(root, held.name, 'held', to);
@@ -296,6 +300,7 @@ export async function renameProfile(
     if (s.global === from) s.global = to;
     const rewritten = new Map<string, string>();
     const left: string[] = [];
+    const approved = await indexFolders(Object.keys(s.trusted));
     for (const d of Object.keys(s.trusted).filter((k) => s.trusted[k] === from)) {
       const pin = await readPin(d);
       if (pin.kind !== 'ok' || pin.name !== from) continue; // the approval is stale anyway
@@ -310,9 +315,9 @@ export async function renameProfile(
         await writeFileAtomic(pin.file, `${to}\n`, st.mode & 0o777);
         rewritten.set(real, pin.file);
       }
-      for (const k of await sameFolderKeys(s.trusted, [d])) if (s.trusted[k] === from) s.trusted[k] = to;
+      for (const k of await sameFolderKeysIn(approved, [d])) if (s.trusted[k] === from) s.trusted[k] = to;
     }
     return { rewritten: [...rewritten.values()], left };
   });
-  return { setup: done.setup, ...done.value };
+  return { setup: done.setup, rehashed: done.rehashed, ...done.value };
 }

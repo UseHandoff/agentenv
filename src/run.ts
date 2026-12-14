@@ -4,7 +4,9 @@ import os from 'node:os';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { isExecutableFile } from './bin.ts';
 import { AgentenvError, EXIT } from './errors.ts';
+import { readHead } from './fsutil.ts';
 
 const MAGIC = [
   [0x7f, 0x45, 0x4c, 0x46], // ELF
@@ -34,15 +36,7 @@ export async function checkRunnable(file: string): Promise<void> {
       exitCode: EXIT.notExecutable,
     });
   }
-  const fh = await fs.open(file, 'r');
-  let head: Buffer;
-  try {
-    const buf = Buffer.alloc(512);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    head = buf.subarray(0, bytesRead);
-  } finally {
-    await fh.close();
-  }
+  const head = await readHead(file, 512);
   if (head[0] === 0x23 && head[1] === 0x21) {
     const line = head.subarray(2).toString('utf8').split('\n')[0] ?? '';
     const interpreter = line.trim().split(/\s+/)[0] ?? '';
@@ -51,14 +45,7 @@ export async function checkRunnable(file: string): Promise<void> {
         exitCode: EXIT.notExecutable,
       });
     }
-    const ist = await fs.stat(interpreter).catch(() => undefined);
-    const ok =
-      ist?.isFile() &&
-      (await fs.access(interpreter, constants.X_OK).then(
-        () => true,
-        () => false,
-      ));
-    if (!ok) {
+    if (!(await isExecutableFile(interpreter))) {
       throw new AgentenvError('bad-shebang', `${file}: its #! interpreter ${interpreter} was not found`, {
         exitCode: EXIT.notExecutable,
       });

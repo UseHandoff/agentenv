@@ -1,16 +1,16 @@
 import path from 'node:path';
 
 import { consoleValues, CONSOLE_VAR, ownedPrefixes, planEnv } from '../env.ts';
-import { normFolder, type FolderKey } from '../folders.ts';
-import { isInside, SYSTEM } from '../paths.ts';
+import { isProjectFolder, normFolder, type FolderKey } from '../folders.ts';
+import { SYSTEM } from '../paths.ts';
 import { entryFor, type Setup } from '../setup-model.ts';
-import { TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
+import { managedVars, TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
 import { VERSION } from '../version.ts';
 
 export interface ShellProfile {
   name: string;
   label?: string;
-  /** Per tool the profile has: variables to export (folder variables, optional and forced ones). */
+  /** Per tool the profile has: variables to export (folder variables and optional ones). */
   set: Partial<Record<ToolId, Record<string, string>>>;
   /** Per tool: variables to remove. */
   unset: Partial<Record<ToolId, string[]>>;
@@ -94,12 +94,9 @@ export function fallbackFor(
 export function buildShellModel(setup: Setup, opts: ModelOptions): ShellModel {
   const shimsDir = path.join(opts.root, 'shims');
   const shimsDirs = [...new Set([shimsDir, path.join(opts.realRoot, 'shims')])];
-  const managed: ShellModel['managed'] = [];
-  for (const id of TOOL_IDS) {
-    const t = TOOLS[id];
-    managed.push({ tool: id, name: t.homeVar });
-    for (const ov of t.optionalVars ?? []) managed.push({ tool: id, name: ov.name });
-  }
+  const managed: ShellModel['managed'] = TOOL_IDS.flatMap((id) =>
+    managedVars(TOOLS[id]).map((name) => ({ tool: id, name })),
+  );
   const ours: ShellModel['ours'] = Object.fromEntries(managed.map((m) => [m.name, [] as Array<[string, string]>]));
 
   const profiles: ShellProfile[] = [];
@@ -123,6 +120,7 @@ export function buildShellModel(setup: Setup, opts: ModelOptions): ShellModel {
       const plan = planEnv(setup, name, id, {}, { root: opts.realRoot });
       const set = { ...plan.set };
       delete set.AGENTENV_PROFILE;
+      delete set.AGENTENV_ACTIVE;
       sp.set[id] = set;
       sp.unset[id] = plan.unset;
       sp.dirs[id] = tf.dir;
@@ -130,7 +128,7 @@ export function buildShellModel(setup: Setup, opts: ModelOptions): ShellModel {
     }
     profiles.push(sp);
   }
-  const systemClears: ShellModel['systemClears'] = { [CONSOLE_VAR]: consoleValues(setup, opts.realRoot) };
+  const systemClears: ShellModel['systemClears'] = { [CONSOLE_VAR]: consoleValues(setup) };
 
   const fk = (key: string): FolderKey =>
     opts.folders?.get(key) ?? { key, spellings: [normFolder(key)], ci: process.platform === 'darwin' };
@@ -138,14 +136,11 @@ export function buildShellModel(setup: Setup, opts: ModelOptions): ShellModel {
     Object.keys(m)
       .sort()
       .map((k) => f(fk(k), m[k] as string));
-  const homes = [normFolder(opts.home)];
-  const isProject = (folder: FolderKey) =>
-    !folder.spellings.some((s) => homes.some((h) => isInside(h, s))) && folder.spellings.every((s) => s !== '/');
   const projectDirs = [
     ...new Map(
       [...Object.keys(setup.trusted), ...Object.keys(setup.rules)]
         .map(fk)
-        .filter(isProject)
+        .filter((f) => isProjectFolder(f, opts.home))
         .map((f) => [f.key, f] as const),
     ).values(),
   ];

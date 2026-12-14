@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { expect } from 'vitest';
+
 export const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const CLI = path.join(REPO, 'dist', 'cli.js');
 export const POSIX = process.platform !== 'win32';
@@ -249,4 +251,53 @@ export async function which(cmd: string): Promise<string | undefined> {
     }
   }
   return undefined;
+}
+
+/** Runs the CLI and expects it to work. */
+export async function runOk(
+  sb: Sandbox,
+  args: string[],
+  opts: { cwd?: string; env?: Record<string, string | undefined> } = {},
+): Promise<RunResult> {
+  const r = await sb.run(args, opts);
+  expect(r.code, `agentenv ${args.join(' ')}\n${r.stdout}\n${r.stderr}`).toBe(0);
+  return r;
+}
+
+/** The first of `files` that exists. Always undefined on Windows (the shells and shims are tested elsewhere). */
+export async function firstFile(files: readonly string[]): Promise<string | undefined> {
+  if (!POSIX) return undefined;
+  for (const f of files) if (await fs.stat(f).catch(() => undefined)) return f;
+  return undefined;
+}
+
+/** Every POSIX shell on this machine, one per name. */
+export async function posixShells(): Promise<string[]> {
+  const found = await Promise.all(
+    ['sh', 'bash', 'zsh', 'dash'].map((name) => firstFile([`/bin/${name}`, `/usr/bin/${name}`])),
+  );
+  return found.filter((f) => f !== undefined);
+}
+
+/** A `bin` folder in the sandbox with `agentenv` in it, as an install would provide. */
+export async function agentenvOnPath(sb: Sandbox): Promise<string> {
+  await sb.write('bin/agentenv', `#!/bin/sh\nexec '${process.execPath}' '${CLI}' "$@"\n`, 0o755);
+  return path.join(sb.base, 'bin');
+}
+
+export interface TempHome {
+  base: string;
+  home: string;
+  root: string;
+  project: string;
+  env: Record<string, string>;
+}
+
+/** A temp HOME with a project folder in it, for the library tests (delete `base` after). */
+export async function tempHome(): Promise<TempHome> {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agentenv-lib-')));
+  const home = path.join(base, 'home');
+  const project = path.join(home, 'Code', 'acme');
+  await fs.mkdir(project, { recursive: true });
+  return { base, home, root: path.join(home, '.agentenv'), project, env: { HOME: home } };
 }

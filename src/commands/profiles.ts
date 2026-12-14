@@ -1,17 +1,27 @@
-import { findOnPath } from '../bin.ts';
 import { envFor } from '../env.ts';
-import { AgentenvError, EXIT } from '../errors.ts';
 import { keychainDeleteCommands } from '../keychain.ts';
 import { SYSTEM } from '../paths.ts';
 import { copyClaudeSetup, createProfile, linkProfile, systemFolders } from '../profiles.ts';
-import { shimsDir } from '../rehash.ts';
 import { describeSource, resolveProfile } from '../resolve.ts';
-import { listProfiles, removeProfile, renameProfile } from '../setup.ts';
+import { listProfiles, removeProfile, renameProfile, toolFolder } from '../setup.ts';
 import type { Setup } from '../setup-model.ts';
 import { describeSignIn, neutralDir, toolSignIn } from '../status.ts';
-import { realRoot } from '../store.ts';
-import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
-import { load, note, parse, printWarnings, regenerate, shq, table, usage, warn, type Ctx } from './context.ts';
+import { TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
+import {
+  changeOptions,
+  load,
+  note,
+  parse,
+  printWarnings,
+  reportRehash,
+  shq,
+  table,
+  toolId,
+  usage,
+  warn,
+  type Ctx,
+} from './context.ts';
+import { toolBinary } from './run.ts';
 
 function parseTools(ctx: Ctx, value: string | undefined): ToolId[] | undefined {
   if (value === undefined) return undefined;
@@ -19,10 +29,17 @@ function parseTools(ctx: Ctx, value: string | undefined): ToolId[] | undefined {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  for (const id of ids)
-    if (!isToolId(id)) throw usage(`unknown tool "${id}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
   if (!ids.length) throw usage('--tools needs at least one tool', ctx.command);
-  return ids as ToolId[];
+  return ids.map((id) => toolId(ctx, id));
+}
+
+/** The Claude folder `--copy-from` names: your normal one (`system`), or a profile's (its other names too). */
+function claudeFolder(ctx: Ctx, setup: Setup, name: string): string {
+  if (name === SYSTEM) return systemFolders(ctx.env).claude;
+  const tf = toolFolder(setup, name, 'claude');
+  if (!tf) throw usage(`--copy-from: "${name}" has no Claude folder (use "system" or a profile name)`, ctx.command);
+  if (tf.broken) throw usage(`--copy-from: "${name}"'s Claude folder can't be used: ${tf.broken}`, ctx.command);
+  return tf.dir;
 }
 
 export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
@@ -35,24 +52,21 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
   const name = positionals[0];
   if (!name) throw usage('give the new profile a name', ctx.command);
   const tools = parseTools(ctx, values.tools);
-  const before = Object.hasOwn((await load(ctx)).setup.profiles, name);
+  const { setup } = await load(ctx);
+  const before = Object.hasOwn(setup.profiles, name);
+  // Checked before anything is made, so a wrong name leaves no new profile behind.
+  const copyFrom = values['copy-from'];
+  const from = copyFrom === undefined ? undefined : claudeFolder(ctx, setup, copyFrom);
   const change = await createProfile(name, {
-    root: ctx.root,
-    env: ctx.env,
+    ...changeOptions(ctx),
     ...(values.label !== undefined ? { label: values.label } : {}),
     ...(tools ? { tools } : {}),
   });
   printWarnings(ctx, change.warnings);
   const p = change.setup.profiles[name];
 
-  const copyFrom = values['copy-from'];
-  if (copyFrom !== undefined) {
+  if (from !== undefined) {
     const claude = p?.tools.claude;
-    let from: string | undefined;
-    if (copyFrom === SYSTEM) from = systemFolders(ctx.env).claude;
-    else from = change.setup.profiles[copyFrom]?.tools.claude?.dir;
-    if (!from)
-      throw usage(`--copy-from: "${copyFrom}" has no Claude folder (use "system" or a profile name)`, ctx.command);
     if (!claude || !change.created.includes(claude.dir)) {
       warn(ctx, '--copy-from only copies into a Claude folder this command just created; nothing copied');
     } else {
@@ -62,7 +76,7 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
     }
   }
 
-  await regenerate(ctx);
+  reportRehash(ctx, change.rehashed);
   ctx.out(`${before ? 'Updated' : 'Created'} profile "${name}"${p?.label ? ` (label: ${p.label})` : ''}:`);
   for (const line of table(
     TOOL_IDS.filter((id) => p?.tools[id]).map((id) => {
@@ -82,30 +96,32 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
   return 0;
 }
 
+/** `--claude DIR`, `--codex DIR`: one option per tool. */
+const folderOptions = Object.fromEntries(TOOL_IDS.map((id) => [id, { type: 'string' }])) as Record<
+  ToolId,
+  { type: 'string' }
+>;
+
 export async function cmdLink(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(
     ctx,
     args,
-    {
-      claude: { type: 'string' },
-      codex: { type: 'string' },
-      label: { type: 'string' },
-      check: { type: 'boolean' },
-    },
+    { ...folderOptions, label: { type: 'string' }, check: { type: 'boolean' } },
     1,
   );
   const name = positionals[0];
   if (!name) throw usage('give the profile a name', ctx.command);
   const dirs: Partial<Record<ToolId, string>> = {};
-  if (values.claude !== undefined) dirs.claude = values.claude;
-  if (values.codex !== undefined) dirs.codex = values.codex;
+  for (const id of TOOL_IDS) {
+    const dir = values[id];
+    if (dir !== undefined) dirs[id] = dir;
+  }
   const change = await linkProfile(name, dirs, {
-    root: ctx.root,
-    env: ctx.env,
+    ...changeOptions(ctx),
     ...(values.label !== undefined ? { label: values.label } : {}),
   });
   printWarnings(ctx, change.warnings);
-  await regenerate(ctx);
+  reportRehash(ctx, change.rehashed);
   ctx.out(
     `Linked into profile "${name}". The folders stay where they are: agentenv moved, copied and wrote nothing in them.`,
   );
@@ -115,9 +131,8 @@ export async function cmdLink(ctx: Ctx, args: string[]): Promise<number> {
       ctx,
       "--check runs each tool's own status command on these folders; like any run, the tool may update files there (Claude Code writes .claude.json)",
     );
-    const rr = await realRoot(ctx.root);
     for (const id of Object.keys(dirs) as ToolId[]) {
-      const real = await findOnPath(TOOLS[id].bin, ctx.env, { skipDirs: [shimsDir(ctx.root), shimsDir(rr)] });
+      const real = await toolBinary(ctx, id);
       if (!real) {
         ctx.out(`  ${TOOLS[id].bin}: not installed`);
         continue;
@@ -135,8 +150,8 @@ export async function cmdRemove(ctx: Ctx, args: string[]): Promise<number> {
   const { positionals } = parse(ctx, args, {}, 1);
   const name = positionals[0];
   if (!name) throw usage('give the profile to remove', ctx.command);
-  const res = await removeProfile(name, { root: ctx.root, env: ctx.env });
-  await regenerate(ctx);
+  const res = await removeProfile(name, changeOptions(ctx));
+  reportRehash(ctx, res.rehashed);
   ctx.out(`Removed profile "${name}". Nothing of yours was deleted.`);
   if (res.wasGlobal) ctx.out('It was the global profile; the global profile is now "system" (your normal setup).');
   if (res.removedRules.length) ctx.out(`Folder rules removed: ${res.removedRules.join(', ')}`);
@@ -178,11 +193,10 @@ export async function cmdRename(ctx: Ctx, args: string[]): Promise<number> {
   const [from, to] = positionals;
   if (!from || !to) throw usage('give the old and the new name', ctx.command);
   const res = await renameProfile(from, to, {
-    root: ctx.root,
-    env: ctx.env,
-    ...(values['no-alias'] ? { alias: false } : {}),
+    ...changeOptions(ctx),
+    alias: !values['no-alias'],
   });
-  await regenerate(ctx);
+  reportRehash(ctx, res.rehashed);
   ctx.out(`Renamed profile "${from}" to "${to}". Its folders stay where they are.`);
   if (!values['no-alias']) ctx.out(`"${from}" keeps working as another name for "${to}".`);
   for (const f of res.rewritten) ctx.out(`  updated ${f}`);
@@ -191,17 +205,6 @@ export async function cmdRename(ctx: Ctx, args: string[]): Promise<number> {
     for (const d of res.left) ctx.out(`  cd ${shq(d)} && agentenv local ${to}`);
   }
   return 0;
-}
-
-export function profilesJson(setup: Setup): unknown[] {
-  return listProfiles(setup).map((e) => ({
-    name: e.name,
-    ...(e.aliasOf !== undefined && { aliasOf: e.aliasOf }),
-    ...(e.label !== undefined && { label: e.label }),
-    tools: e.tools,
-    ...(e.console && { console: e.console }),
-    keepEnv: e.keepEnv,
-  }));
 }
 
 export async function cmdProfiles(ctx: Ctx, args: string[]): Promise<number> {
@@ -219,9 +222,7 @@ export async function cmdProfiles(ctx: Ctx, args: string[]): Promise<number> {
   }
   const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup });
   if (values.json) {
-    ctx.out(
-      JSON.stringify({ current: res.profile, global: setup.global ?? SYSTEM, profiles: profilesJson(setup) }, null, 2),
-    );
+    ctx.out(JSON.stringify({ current: res.profile, global: setup.global ?? SYSTEM, profiles: list }, null, 2));
     return 0;
   }
   const origin = ` (${describeSource(res.source)})`;
@@ -255,13 +256,4 @@ export async function cmdProfiles(ctx: Ctx, args: string[]): Promise<number> {
   }
   for (const line of table(rows)) ctx.out(line);
   return 0;
-}
-
-export function assertKnown(setup: Setup, name: string): void {
-  if (name !== SYSTEM && !Object.hasOwn(setup.profiles, name)) {
-    throw new AgentenvError('unknown-profile', `unknown profile "${name}"`, {
-      exitCode: EXIT.unknownProfile,
-      hint: 'see: agentenv profiles',
-    });
-  }
 }

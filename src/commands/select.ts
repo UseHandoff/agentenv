@@ -3,25 +3,33 @@ import path from 'node:path';
 
 import { AgentenvError, EXIT } from '../errors.ts';
 import { sameFolderKeys } from '../folders.ts';
-import { lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from '../fsutil.ts';
-import { pinFolder } from '../local.ts';
-import { ancestors, assertLabel, assertShellSafePath, SYSTEM } from '../paths.ts';
+import { lstatOrUndefined, readTextOrUndefined, writeFileAtomic } from '../fsutil.ts';
+import { pinFolder, spellingsOf } from '../local.ts';
+import { ancestors, assertLabel, SYSTEM } from '../paths.ts';
 import { parsePin, PIN_FILE, readPin } from '../pin.ts';
-import { describeSource, isHandSet, resolveProfile, startDir, type Resolution } from '../resolve.ts';
-import { realRoot } from '../store.ts';
+import { describeSource, isHandSet, resolveProfile, speaksFor, startDir, type Resolution } from '../resolve.ts';
+import { assertKnown, type Setup } from '../setup-model.ts';
+import { ROOT_FILES } from '../store.ts';
 import { sanitize } from '../text.ts';
 import { TOOL_IDS, TOOLS } from '../tools.ts';
-import { commit, debug, load, parse, printWarnings, regenerate, shq, staleNote, usage, type Ctx } from './context.ts';
-import { assertKnown } from './profiles.ts';
+import {
+  changeOptions,
+  commit,
+  debug,
+  load,
+  parse,
+  printWarnings,
+  reportRehash,
+  shq,
+  staleNote,
+  usage,
+  type Ctx,
+} from './context.ts';
 
 /** The spellings of a folder to record: the real path, plus $PWD's when it differs. */
 async function spellings(ctx: Ctx, dir: string): Promise<string[]> {
   const abs = path.resolve(ctx.physicalCwd, dir);
-  const real = await realpathOrSelf(abs);
-  const out = new Set([real, abs]);
-  if (path.resolve(ctx.physicalCwd, dir) === ctx.physicalCwd) out.add(ctx.cwd);
-  for (const s of out) assertShellSafePath(s, 'the folder');
-  return [...out];
+  return spellingsOf(abs, abs === ctx.physicalCwd ? [ctx.cwd] : []);
 }
 
 /** Removes every key of `map` that names the same folder as `dirs` (other spellings included). */
@@ -90,11 +98,6 @@ export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
   const name = positionals[0];
   if (name === undefined) {
     const { setup } = await load(ctx);
-    const rule = (await sameFolderKeys(setup.rules, here))[0];
-    if (rule !== undefined) {
-      ctx.out(`${setup.rules[rule]} (folder rule for ${rule})`);
-      return 0;
-    }
     const res = await resolveProfile(ctx.cwd, { env: { ...ctx.env, AGENTENV_PROFILE: '' }, root: ctx.root, setup });
     printWarnings(
       ctx,
@@ -111,14 +114,24 @@ export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
   if (values['no-file']) {
     await commit(ctx, async (s) => {
       assertKnown(s, name);
+      // An approved .agentenv here is looked at before a rule, so the rule would change nothing.
+      const pin = await readPin(ctx.physicalCwd);
+      if (pin.kind === 'ok' && pin.name !== name) {
+        const approved = await sameFolderKeys(s.trusted, here);
+        if (approved.some((d) => s.trusted[d] === pin.name))
+          throw new AgentenvError('pin-wins', `${pin.file} says "${pin.name}", and it wins over a folder rule here`, {
+            exitCode: EXIT.usage,
+            hint: `change it: agentenv local ${name}; or take it out first: agentenv local --unset`,
+          });
+      }
       await dropSameFolder(s.rules, here);
       for (const d of here) s.rules[d] = name;
     });
     ctx.out(`Folder rule: ${ctx.cwd} and below use "${name}" (no file written).`);
     return 0;
   }
-  const pinned = await pinFolder(ctx.physicalCwd, name, { root: ctx.root, env: ctx.env, spellings: here });
-  await regenerate(ctx);
+  const pinned = await pinFolder(ctx.physicalCwd, name, { ...changeOptions(ctx), spellings: here });
+  reportRehash(ctx, pinned.rehashed);
   ctx.out(`Wrote ${pinned.file} ("${name}") and approved it.`);
   await gitHint(ctx, ctx.physicalCwd, name);
   return 0;
@@ -192,13 +205,16 @@ export async function cmdShell(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(ctx, args, { unset: { type: 'boolean' }, fish: { type: 'boolean' } }, 1);
   const fish = values.fish === true;
   const cur = ctx.env.AGENTENV_PROFILE ?? '';
-  const setOld = fish ? `set -gx AGENTENV_PROFILE_OLD ${shq(cur)}` : `export AGENTENV_PROFILE_OLD=${shq(cur)}`;
-  if (values.unset) {
-    ctx.out(setOld);
-    ctx.out(fish ? 'set -e AGENTENV_PROFILE' : 'unset AGENTENV_PROFILE');
-    hookNote(ctx, 'agentenv shell --unset', fish);
+  const set = (name: string, v: string) => ctx.out(fish ? `set -gx ${name} ${shq(v)}` : `export ${name}=${shq(v)}`);
+  /** The lines that switch to `profile` ('': none). */
+  const use = (profile: string, cmd: string): number => {
+    set('AGENTENV_PROFILE_OLD', cur);
+    if (profile) set('AGENTENV_PROFILE', profile);
+    else ctx.out(fish ? 'set -e AGENTENV_PROFILE' : 'unset AGENTENV_PROFILE');
+    hookNote(ctx, cmd, fish);
     return 0;
-  }
+  };
+  if (values.unset) return use('', 'agentenv shell --unset');
   const name = positionals[0];
   if (name === undefined) {
     if (cur) {
@@ -214,17 +230,10 @@ export async function cmdShell(ctx: Ctx, args: string[]): Promise<number> {
       ctx.err('agentenv: no previous shell profile to go back to');
       return 1;
     }
-    ctx.out(setOld);
-    if (old === '') ctx.out(fish ? 'set -e AGENTENV_PROFILE' : 'unset AGENTENV_PROFILE');
-    else ctx.out(fish ? `set -gx AGENTENV_PROFILE ${old}` : `export AGENTENV_PROFILE=${old}`);
-    hookNote(ctx, 'agentenv shell -', fish);
-    return 0;
+    return use(old, 'agentenv shell -');
   }
   assertKnown((await load(ctx)).setup, name);
-  ctx.out(setOld);
-  ctx.out(fish ? `set -gx AGENTENV_PROFILE ${name}` : `export AGENTENV_PROFILE=${name}`);
-  hookNote(ctx, `agentenv shell ${name}`, fish);
-  return 0;
+  return use(name, `agentenv shell ${name}`);
 }
 
 function hookNote(ctx: Ctx, cmd: string, fish: boolean): void {
@@ -236,28 +245,28 @@ function hookNote(ctx: Ctx, cmd: string, fish: boolean): void {
 }
 
 /** The decision here, with its debug lines. */
-async function here(ctx: Ctx): Promise<{ res: Resolution; exists: boolean }> {
+async function here(ctx: Ctx): Promise<{ res: Resolution; setup: Setup }> {
   const { setup, exists } = await load(ctx);
   const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup });
   debug(ctx, `${describeSource(res.source)}: "${res.profile}"`);
   printWarnings(ctx, res.warnings);
   await staleNote(ctx, setup, exists);
-  return { res, exists };
+  return { res, setup };
 }
 
 export async function cmdCurrent(ctx: Ctx, args: string[]): Promise<number> {
   parse(ctx, args, {});
-  const { setup } = await load(ctx);
-  const { res } = await here(ctx);
+  const { res, setup } = await here(ctx);
   ctx.out(`${res.profile} (${describeSource(res.source)})`);
-  const roots = [ctx.root, await realRoot(ctx.root)];
   if (res.source.kind !== 'env' || res.profile === SYSTEM) {
     for (const id of TOOL_IDS) {
-      if (setup.settings.respectHandSetEnv && isHandSet(setup, id, ctx.env, { roots })) {
+      if (setup.settings.respectHandSetEnv && isHandSet(setup, id, ctx.env)) {
         const v = TOOLS[id].homeVar;
         ctx.out(`${TOOLS[id].bin}: uses the hand-set ${v}=${ctx.env[v] ?? ''} instead`);
         continue;
       }
+      // A profile that has a folder for the tool decides it: the same answer as `res`.
+      if (speaksFor(setup, res.profile, id)) continue;
       const forTool = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, tool: id });
       if (forTool.profile !== res.profile)
         ctx.err(
@@ -285,19 +294,10 @@ export async function cmdProfileOrigin(ctx: Ctx, args: string[]): Promise<number
   parse(ctx, args, {});
   const { res } = await here(ctx);
   const s = res.source;
-  ctx.out(
-    s.kind === 'env'
-      ? 'AGENTENV_PROFILE environment variable'
-      : s.kind === 'pin'
-        ? s.file
-        : s.kind === 'rule'
-          ? `folder rule for ${s.folder}`
-          : s.kind === 'global'
-            ? (s.file ?? path.join(ctx.root, 'profile'))
-            : s.kind === 'hand-set'
-              ? `${s.variable} environment variable`
-              : path.join(ctx.root, 'profile'),
-  );
+  if (s.kind === 'env') ctx.out('AGENTENV_PROFILE environment variable');
+  else if (s.kind === 'pin') ctx.out(s.file);
+  else if (s.kind === 'rule') ctx.out(`folder rule for ${s.folder}`);
+  else ctx.out(path.join(ctx.root, ROOT_FILES.global));
   return 0;
 }
 
@@ -314,7 +314,7 @@ export async function cmdProfileFile(ctx: Ctx, args: string[]): Promise<number> 
     }
   }
   if (positionals[0] !== undefined) return 1;
-  ctx.out(path.join(ctx.root, 'profile'));
+  ctx.out(path.join(ctx.root, ROOT_FILES.global));
   return 0;
 }
 

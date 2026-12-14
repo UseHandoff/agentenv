@@ -3,26 +3,23 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { findOnPath, searchPath } from './bin.ts';
-import { errorMessage } from './fsutil.ts';
-import { indexFolders, keysAt, walkSteps } from './folders.ts';
+import { indexFolders, keysAt } from './folders.ts';
 import { installedVersion, launcherFile } from './install.ts';
-import { ensureDir, lstatOrUndefined, readTextOrUndefined, realpathOrSelf } from './fsutil.ts';
+import { ensureDir, errorMessage, lstatOrUndefined, readTextOrUndefined, realpathOrSelf } from './fsutil.ts';
 import { bakedRealPath } from './gen/shim.ts';
 import { ancestors, homeFrom, isInside } from './paths.ts';
 import { readPin } from './pin.ts';
 import { settingsCredentialFindings, systemFolders } from './profiles.ts';
-import { hookFile, projectFolders, shimsDir, staleFiles, UNSUPPORTED_PLATFORM } from './rehash.ts';
-import { isHandSet, isKnown, resolveProfile } from './resolve.ts';
-import { entryFor, type Setup } from './setup-model.ts';
-import { findShellInit, loadLine, shellOf } from './shell-init.ts';
-import { emptySetup, layoutOf, readConfigFile, readLayout, realRoot } from './store.ts';
+import { projectFolders, shimsDir, staleFiles, UNSUPPORTED_PLATFORM } from './rehash.ts';
+import { isHandSet, resolveProfile } from './resolve.ts';
+import { entryFor, isKnown, type Setup } from './setup-model.ts';
+import { findShellInit, loadLine, pathLine, shellOf, startupFileFor, tildePath } from './shell-init.ts';
+import { emptySetup, entryPath, layoutOf, readConfigFile, readLayout, realRoot } from './store.ts';
 import { runCapture } from './status.ts';
 import { shellQuote as shq } from './text.ts';
-import { TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import { allCredentialVars, managedVars, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 import { compareVersions } from './version.ts';
-
-export { compareVersions } from './version.ts';
 
 export type Level = 'ok' | 'info' | 'warn' | 'problem';
 export type Area = 'install' | 'environment' | 'profiles' | 'shared logins' | 'versions' | 'folders';
@@ -63,21 +60,47 @@ const STARTUP_FILES = [
   '.config/fish/config.fish',
 ];
 
-const GLOBAL_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'CODEX_SQLITE_HOME'];
+/** Variables that redirect every profile's account state. */
+const SHARED_STATE_VARS = TOOL_IDS.flatMap((id) => TOOLS[id].alwaysUnset);
+const GLOBAL_VARS = [...TOOL_IDS.map((id) => TOOLS[id].homeVar), ...SHARED_STATE_VARS];
+
+/** What each section looks at, and where it reports. */
+interface Scope {
+  root: string;
+  env: Env;
+  cwd: string;
+  home: string;
+  setup: Setup;
+  add: (level: Level, area: Area, message: string, fix?: string) => void;
+}
 
 /** Finds leaks and misconfigurations. Read-only except for version probes under `<root>/cache`. Never prints values of credential variables. */
 export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
   const { root, env, cwd } = opts;
   const checks: Check[] = [];
-  const add = (level: Level, area: Area, message: string, fix?: string) =>
-    checks.push(fix === undefined ? { level, area, message } : { level, area, message, fix });
+  const add: Scope['add'] = (level, area, message, fix) =>
+    void checks.push(fix === undefined ? { level, area, message } : { level, area, message, fix });
   const rr = await realRoot(root);
-  let config: Setup;
+  const { setup, exists } = await readSetup(root, rr, add);
+  const scope: Scope = { root, env, cwd, home: homeFrom(env), setup, add };
+  const reals = await checkInstall(scope, exists, opts.self);
+  await checkEnvironment(scope);
+  await checkProfiles(scope);
+  await checkSharedLogins(scope);
+  if (opts.versions !== false) await checkVersions(scope, reals);
+  const resolved = await checkFolders(scope);
+  const has = (level: Level) => checks.some((c) => c.level === level);
+  return { checks, exitCode: has('problem') ? 2 : has('warn') || !resolved ? 1 : 0 };
+}
+
+/** The setup, and whether agentenv is set up here. One that can't be read is a problem, and reads as empty. */
+async function readSetup(root: string, rr: string, add: Scope['add']): Promise<{ setup: Setup; exists: boolean }> {
+  let setup: Setup;
   let exists = false;
   try {
     const cfg = await readConfigFile(root);
-    config = await readLayout(root);
-    exists = cfg.kind !== 'none' || Object.keys(config.profiles).length > 0;
+    setup = await readLayout(root);
+    exists = cfg.kind !== 'none' || Object.keys(setup.profiles).length > 0;
     if (cfg.kind === 'v1')
       add(
         'info',
@@ -94,99 +117,101 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
       );
   } catch (e) {
     add('problem', 'install', `your setup can't be read: ${errorMessage(e)}`);
-    config = emptySetup(root, rr);
+    setup = emptySetup(root, rr);
   }
-  const home = homeFrom(env);
+  return { setup, exists };
+}
+
+/** The shims, PATH, the command and the startup file. Returns the binary each tool runs. */
+async function checkInstall(
+  { root, env, cwd, home, setup, add }: Scope,
+  exists: boolean,
+  self: string | undefined,
+): Promise<Partial<Record<ToolId, string>>> {
   const reals: Partial<Record<ToolId, string>> = {};
-
-  // Install
   if (!exists) add('problem', 'install', `agentenv is not set up in ${root}`, 'agentenv init');
-  if (process.platform === 'win32') {
-    add('info', 'install', UNSUPPORTED_PLATFORM);
-  } else if (exists) {
-    const sd = shimsDir(root);
-    const sdReal = await realpathOrSelf(sd);
-    const avoid = await projectFolders(config, env, cwd);
-    for (const id of TOOL_IDS) {
-      const t = TOOLS[id];
-      const shim = path.join(sd, t.bin);
-      const text = await readTextOrUndefined(shim);
-      const now = (await searchPath(t.bin, env, { skipDirs: [sd, sdReal], avoid })).file;
-      if (now) reals[id] = now;
-      if (text === undefined) {
-        add('warn', 'install', `${t.bin} has no shim, so it runs without agentenv`, 'agentenv rehash');
-        continue;
-      }
-      const baked = bakedRealPath(text);
-      if (baked === undefined) {
-        add(
-          'info',
-          'install',
-          now
-            ? `the ${t.bin} shim has no binary yet, so it searches PATH each run (found ${now})`
-            : `${t.bin} is not installed; its shim stops with an error until it is`,
-          now ? 'agentenv rehash' : undefined,
-        );
-      } else if (!(await lstatOrUndefined(baked))) {
-        add('warn', 'install', `the ${t.bin} shim points at ${baked}, which no longer exists`, 'agentenv rehash');
-      } else {
-        reals[id] = baked;
-        if (now && now !== baked)
-          add(
-            'warn',
-            'install',
-            `the ${t.bin} shim runs ${baked}, but PATH now finds ${now} first; "agentenv rehash" switches the shim to it`,
-          );
-      }
-      const first = await findOnPath(t.bin, env);
-      if (!first) {
+  if (process.platform === 'win32') add('info', 'install', UNSUPPORTED_PLATFORM);
+  if (process.platform === 'win32' || !exists) return reals;
+  const fix = await pathFix(root, home, env);
+  const sd = shimsDir(root);
+  const sdReal = await realpathOrSelf(sd);
+  const avoid = await projectFolders(setup, env, cwd);
+  for (const id of TOOL_IDS) {
+    const t = TOOLS[id];
+    const shim = path.join(sd, t.bin);
+    const text = await readTextOrUndefined(shim);
+    const now = (await searchPath(t.bin, env, { skipDirs: [sd], avoid })).file;
+    if (now) reals[id] = now;
+    if (text === undefined) {
+      add('warn', 'install', `${t.bin} has no shim, so it runs without agentenv`, 'agentenv rehash');
+      continue;
+    }
+    const baked = bakedRealPath(text);
+    if (baked === undefined) {
+      add(
+        'info',
+        'install',
+        now
+          ? `the ${t.bin} shim has no binary yet, so it searches PATH each run (found ${now})`
+          : `${t.bin} is not installed; its shim stops with an error until it is`,
+        now ? 'agentenv rehash' : undefined,
+      );
+    } else if (!(await lstatOrUndefined(baked))) {
+      add('warn', 'install', `the ${t.bin} shim points at ${baked}, which no longer exists`, 'agentenv rehash');
+    } else {
+      reals[id] = baked;
+      if (now && now !== baked)
         add(
           'warn',
           'install',
-          `the shims folder is not on PATH, so "${t.bin}" doesn't go through agentenv`,
-          pathFix(root, env),
+          `the ${t.bin} shim runs ${baked}, but PATH now finds ${now} first; "agentenv rehash" switches the shim to it`,
         );
-      } else if ((await realpathOrSelf(path.dirname(first))) !== sdReal) {
-        add('warn', 'install', `"${t.bin}" on PATH is ${first}, found before the shims`, pathFix(root, env));
-      } else {
-        add('ok', 'install', `"${t.bin}" goes through the agentenv shim (real binary: ${baked ?? 'none yet'})`);
-      }
     }
-    add(
-      'info',
-      'install',
-      'shell aliases and functions named claude or codex bypass the shims; doctor cannot see them',
-      'type claude codex',
-    );
-    const stale = await staleFiles(root, config, env);
-    if (stale.length) add('warn', 'install', `out of date: ${stale.join(', ')}`, 'agentenv rehash');
-    const other = await findOnPath('agentenv', env, { skipDirs: [sd, sdReal] });
-    if (other && opts.self && !(await sameAgentenv(other, opts.self))) {
-      add('warn', 'install', `another agentenv on PATH (${other}) runs instead of this one (${opts.self})`);
-    }
-    const mine = await installedVersion({ root });
-    if (mine !== null) {
-      const launcher = launcherFile(root);
-      if (other && (await realpathOrSelf(other)) !== (await realpathOrSelf(launcher)))
-        add('info', 'install', `${launcher} (agentenv ${mine}) is shadowed by ${other}, which comes first on PATH`);
-      else add('ok', 'install', `the agentenv command is ${launcher} (agentenv ${mine})`);
-    }
-    const sh = shellOf(env.SHELL ?? '');
-    if (sh) {
-      const init = await findShellInit({ home, shell: sh, env });
-      if (init.state === 'none' && init.file)
-        add(
-          'warn',
-          'install',
-          `${init.file} doesn't load agentenv's hook, so new terminal windows don't use it`,
-          `agentenv init, or add this line to ${init.file}: ${loadLine(sh, root, home)}`,
-        );
-      else if (init.file) add('ok', 'install', `${init.file} loads agentenv's hook`);
+    const first = await findOnPath(t.bin, env);
+    if (!first) {
+      add('warn', 'install', `the shims folder is not on PATH, so "${t.bin}" doesn't go through agentenv`, fix);
+    } else if ((await realpathOrSelf(path.dirname(first))) !== sdReal) {
+      add('warn', 'install', `"${t.bin}" on PATH is ${first}, found before the shims`, fix);
+    } else {
+      add('ok', 'install', `"${t.bin}" goes through the agentenv shim (real binary: ${baked ?? 'none yet'})`);
     }
   }
+  add(
+    'info',
+    'install',
+    'shell aliases and functions named claude or codex bypass the shims; doctor cannot see them',
+    'type claude codex',
+  );
+  const stale = await staleFiles(root, setup, env);
+  if (stale.length) add('warn', 'install', `out of date: ${stale.join(', ')}`, 'agentenv rehash');
+  const other = await findOnPath('agentenv', env, { skipDirs: [sd] });
+  if (other && self && !(await sameAgentenv(other, self))) {
+    add('warn', 'install', `another agentenv on PATH (${other}) runs instead of this one (${self})`);
+  }
+  const mine = await installedVersion({ root });
+  if (mine !== null) {
+    const launcher = launcherFile(root);
+    if (other && (await realpathOrSelf(other)) !== (await realpathOrSelf(launcher)))
+      add('info', 'install', `${launcher} (agentenv ${mine}) is shadowed by ${other}, which comes first on PATH`);
+    else add('ok', 'install', `the agentenv command is ${launcher} (agentenv ${mine})`);
+  }
+  const sh = shellOf(env.SHELL ?? '');
+  if (sh) {
+    const init = await findShellInit({ home, shell: sh, env });
+    if (init.state === 'none' && init.file)
+      add(
+        'warn',
+        'install',
+        `${init.file} doesn't load agentenv's hook, so new terminal windows don't use it`,
+        `agentenv init, or add this line to ${init.file}: ${loadLine(sh, root, home)}`,
+      );
+    else if (init.file) add('ok', 'install', `${init.file} loads agentenv's hook`);
+  }
+  return reals;
+}
 
-  // Environment
-  const roots = [root, rr];
+/** Variables that pick an account or redirect a sign-in: in this shell, for GUI apps, and in startup files. */
+async function checkEnvironment({ env, home, setup, add }: Scope): Promise<void> {
   for (const id of TOOL_IDS) {
     const v = TOOLS[id].homeVar;
     const value = env[v];
@@ -194,20 +219,20 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
     if (value === '') add('warn', 'environment', `${v} is set but empty; agentenv treats it as unset`, `unset ${v}`);
     else if (value.startsWith('~') || !path.isAbsolute(value))
       add('warn', 'environment', `${v} is not an absolute path ("~" is not expanded)`);
-    else if (isHandSet(config, id, env, { roots }))
+    else if (isHandSet(setup, id, env))
       add(
         'warn',
         'environment',
         `${v} is set in this environment (by hand, not by agentenv): ${TOOLS[id].bin} will use it as-is`,
-        config.settings.respectHandSetEnv ? `unset ${v}` : undefined,
+        setup.settings.respectHandSetEnv ? `unset ${v}` : undefined,
       );
   }
-  for (const v of ['CLAUDE_SECURESTORAGE_CONFIG_DIR', 'CODEX_SQLITE_HOME']) {
+  for (const v of SHARED_STATE_VARS) {
     if (env[v] !== undefined) {
       add(
         'problem',
         'environment',
-        `${v} is set: it makes every profile share one ${v.startsWith('CLAUDE') ? 'login' : 'state database'} (shims remove it)`,
+        `${v} is set: it makes every profile share one account state (shims remove it)`,
         `unset ${v}`,
       );
     }
@@ -255,16 +280,19 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
       }
     });
   }
+}
 
-  // Profiles
+/** Each profile's folders, two profiles on one folder, and this project's Claude settings. */
+async function checkProfiles({ root, env, cwd, home, setup, add }: Scope): Promise<void> {
   const sys = systemFolders(env);
   const all: Array<{ profile: string; tool: ToolId; dir: string; real: string }> = [];
-  const layout = layoutOf(config);
+  const layout = layoutOf(setup);
+  const stray = new Set((layout?.stray ?? []).map((s) => s.name));
   for (const s of layout?.stray ?? [])
     add('problem', 'profiles', s.why, `fix or remove ${path.join(root, 'profiles', s.name)}`);
   for (const h of Object.values(layout?.held ?? {})) {
     if (h.for !== undefined) continue;
-    const linked = Object.values(config.profiles).some((e) =>
+    const linked = Object.values(setup.profiles).some((e) =>
       TOOL_IDS.some((id) => e.tools[id]?.kind === 'link' && h.dirs.some((d) => isInside(e.tools[id]?.dir ?? '', d))),
     );
     if (!linked && h.dirs.length)
@@ -275,9 +303,10 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
         h.dirs.map((d) => `rm -rf ${shq(d)}`).join('; '),
       );
   }
-  for (const name of Object.keys(config.profiles).sort()) {
-    const p = config.profiles[name];
-    if (!p || p.aliasOf !== undefined) continue;
+  for (const name of Object.keys(setup.profiles).sort()) {
+    const p = setup.profiles[name];
+    // A broken name is reported above, once.
+    if (!p || p.aliasOf !== undefined || stray.has(name)) continue;
     for (const id of TOOL_IDS) {
       const tc = p.tools[id];
       if (!tc) continue;
@@ -290,8 +319,8 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
           'profiles',
           `${where} can't be used: ${tc.broken}`,
           ours
-            ? `agentenv doctor`
-            : `fix the link ${path.join(root, 'profiles', name, TOOLS[id].folder)} (it must be an absolute path to a folder), or: agentenv remove ${name}`,
+            ? `move ${dir} away, then: agentenv add ${name} --tools ${id}`
+            : `fix the link ${entryPath(root, name, id)} (it must be an absolute path to a folder), or: agentenv remove ${name}`,
         );
         continue;
       }
@@ -357,10 +386,10 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
   for (const [file, text] of project) {
     for (const f of settingsCredentialFindings(text)) add('warn', 'profiles', `${file} ${f}`);
   }
+}
 
-  // Shared logins (without reading the Keychain)
-  if (env.CLAUDE_SECURESTORAGE_CONFIG_DIR !== undefined)
-    add('problem', 'shared logins', 'CLAUDE_SECURESTORAGE_CONFIG_DIR is set: every profile uses one Claude login');
+/** Sign-ins several profiles would share (without reading the Keychain). */
+async function checkSharedLogins({ env, setup, add }: Scope): Promise<void> {
   if (process.platform === 'darwin') {
     const user = env.USER ?? os.userInfo().username;
     for (const f of [
@@ -375,8 +404,8 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
         );
     }
   }
-  const claudeProfiles = Object.keys(config.profiles).filter((n) => config.profiles[n]?.tools.claude);
-  const notIsolated = claudeProfiles.filter((n) => entryFor(config, n)?.console === undefined);
+  const claudeProfiles = Object.keys(setup.profiles).filter((n) => setup.profiles[n]?.tools.claude);
+  const notIsolated = claudeProfiles.filter((n) => entryFor(setup, n)?.console === undefined);
   if (notIsolated.length) {
     add(
       'info',
@@ -391,47 +420,47 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
       'Claude Code keeps a few machine-wide files in ~/.claude for every profile (.device-keys.json, state/unattended-serving-consent.json, state/settings-review.json)',
     );
   }
+}
 
-  // Versions
-  if (opts.versions !== false) {
-    for (const id of TOOL_IDS) {
-      const real = reals[id] ?? (await findOnPath(TOOLS[id].bin, env, { skipDirs: [shimsDir(root), shimsDir(rr)] }));
-      if (!real) continue;
-      const v = await probeVersion(id, real, root, env);
-      if (!v) add('info', 'versions', `could not read the ${TOOLS[id].bin} version`);
-      else {
-        const cmp = compareVersions(v, TOOLS[id].testedVersion);
-        if (cmp < 0)
-          add(
-            'warn',
-            'versions',
-            `${TOOLS[id].bin} ${v} is older than ${TOOLS[id].testedVersion}, the version agentenv was tested with`,
-          );
-        else
-          add(
-            cmp === 0 ? 'ok' : 'info',
-            'versions',
-            `${TOOLS[id].bin} ${v}${cmp > 0 ? ` (newer than ${TOOLS[id].testedVersion}, the version agentenv was tested with)` : ''}`,
-          );
-      }
+async function checkVersions({ root, env, add }: Scope, reals: Partial<Record<ToolId, string>>): Promise<void> {
+  for (const id of TOOL_IDS) {
+    const real = reals[id] ?? (await findOnPath(TOOLS[id].bin, env, { skipDirs: [shimsDir(root)] }));
+    if (!real) continue;
+    const v = await probeVersion(id, real, root, env);
+    if (!v) add('info', 'versions', `could not read the ${TOOLS[id].bin} version`);
+    else {
+      const cmp = compareVersions(v, TOOLS[id].testedVersion);
+      if (cmp < 0)
+        add(
+          'warn',
+          'versions',
+          `${TOOLS[id].bin} ${v} is older than ${TOOLS[id].testedVersion}, the version agentenv was tested with`,
+        );
+      else
+        add(
+          cmp === 0 ? 'ok' : 'info',
+          'versions',
+          `${TOOLS[id].bin} ${v}${cmp > 0 ? ` (newer than ${TOOLS[id].testedVersion}, the version agentenv was tested with)` : ''}`,
+        );
     }
   }
+}
 
-  // Folders
-  const trusted = await indexFolders(Object.keys(config.trusted));
-  for (const { dir: d, quiet } of await walkSteps(cwd)) {
-    if (quiet) continue;
+/** The `.agentenv` files on the way up, and names that are gone. False when no profile can be worked out here. */
+async function checkFolders({ root, env, cwd, setup, add }: Scope): Promise<boolean> {
+  const trusted = await indexFolders(Object.keys(setup.trusted));
+  for (const d of ancestors(await realpathOrSelf(cwd))) {
     const pin = await readPin(d);
     if (pin.kind === 'invalid') add('warn', 'folders', `${pin.file} is ignored: ${pin.reason}`);
     else if (pin.kind === 'ok') {
-      if (!keysAt(trusted, d).some((k) => config.trusted[k] === pin.name))
+      if (!keysAt(trusted, d).some((k) => setup.trusted[k] === pin.name))
         add(
           'warn',
           'folders',
           `${pin.file} (says "${pin.name}") isn't approved, so it is ignored`,
           `agentenv trust ${shq(d)}`,
         );
-      else if (!isKnown(config, pin.name))
+      else if (!isKnown(setup, pin.name))
         add(
           'problem',
           'folders',
@@ -440,34 +469,29 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
         );
     }
   }
-  for (const [d, n] of Object.entries(config.rules))
-    if (!isKnown(config, n))
+  for (const [d, n] of Object.entries(setup.rules))
+    if (!isKnown(setup, n))
       add(
         'problem',
         'folders',
         `the folder rule for ${d} names an unknown profile "${n}"`,
         `agentenv local --no-file --unset (in ${d})`,
       );
-  for (const [d, n] of Object.entries(config.trusted))
-    if (!isKnown(config, n))
+  for (const [d, n] of Object.entries(setup.trusted))
+    if (!isKnown(setup, n))
       add(
         'warn',
         'folders',
         `the approval for ${d} names an unknown profile "${n}"`,
         `agentenv trust --unset ${shq(d)}`,
       );
-  if (config.global !== undefined && !isKnown(config, config.global))
-    add('problem', 'folders', `the global profile "${config.global}" does not exist`, 'agentenv global <name>');
-  const res = await resolveProfile(cwd, { env, root, setup: config }).catch(() => undefined);
-  if (!res) {
-    const exitCode = checks.some((c) => c.level === 'problem') ? 2 : 1;
-    return { checks, exitCode };
-  }
+  if (setup.global !== undefined && !isKnown(setup, setup.global))
+    add('problem', 'folders', `the global profile "${setup.global}" does not exist`, 'agentenv global <name>');
+  const res = await resolveProfile(cwd, { env, root, setup }).catch(() => undefined);
+  if (!res) return false;
   for (const w of res.warnings) if (w.code === 'label-mismatch') add('warn', 'folders', w.message);
   add('info', 'folders', `here: ${res.profile}`);
-
-  const exitCode = checks.some((c) => c.level === 'problem') ? 2 : checks.some((c) => c.level === 'warn') ? 1 : 0;
-  return { checks, exitCode };
+  return true;
 }
 
 /**
@@ -483,18 +507,11 @@ async function sameAgentenv(found: string, self: string): Promise<boolean> {
   return text !== undefined && (text.includes(b) || text.includes(self) || text.includes(path.dirname(b)));
 }
 
-function pathFix(root: string, env: Env): string {
-  const name = path.basename(env.SHELL ?? '');
-  const shell = name === 'bash' || name === 'fish' ? name : 'zsh';
-  const file =
-    shell === 'zsh'
-      ? '~/.zshrc'
-      : shell === 'fish'
-        ? '~/.config/fish/config.fish'
-        : process.platform === 'darwin'
-          ? '~/.bash_profile'
-          : '~/.bashrc';
-  return `add "source ${hookFile(root, shell)}" at the end of ${file}, or: export PATH=${shq(path.join(root, 'shims'))}:"$PATH"`;
+/** How to get the shims on PATH: the hook line and the file it goes in (the one `init` uses), or only the PATH line. */
+async function pathFix(root: string, home: string, env: Env): Promise<string> {
+  const shell = shellOf(env.SHELL ?? '') ?? 'zsh';
+  const file = tildePath(await startupFileFor(shell, home, env), home);
+  return `add this line at the end of ${file}: ${loadLine(shell, root, home)}; or: ${pathLine(root, home)}`;
 }
 
 function checkCodexToml(
@@ -541,12 +558,7 @@ async function projectClaudeSettings(cwd: string, home: string): Promise<Array<[
 
 /** The environment for probes: no credential or account variables. */
 function cleanEnv(env: Env): Record<string, string> {
-  const drop = new Set([
-    ...TOOL_IDS.flatMap((id) => [...TOOLS[id].credentialEnv, ...TOOLS[id].alwaysUnset]),
-    'CLAUDE_CONFIG_DIR',
-    'CODEX_HOME',
-    'ANTHROPIC_CONFIG_DIR',
-  ]);
+  const drop = new Set([...allCredentialVars(), ...TOOL_IDS.flatMap((id) => managedVars(TOOLS[id]))]);
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) if (v !== undefined && !drop.has(k)) out[k] = v;
   return out;

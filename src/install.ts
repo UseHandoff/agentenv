@@ -17,7 +17,7 @@ import type { Env } from './types.ts';
 import { compareVersions } from './version.ts';
 
 /** The second line of the launcher: which build it runs. */
-export const LAUNCHER_MARK = '# agentenv-command ';
+const LAUNCHER_MARK = '# agentenv-command ';
 
 /** The exit code and line of the launcher when there's no Node.js 22 or newer on PATH. */
 export const NO_NODE_EXIT = 69;
@@ -57,7 +57,7 @@ async function entryOf(dir: string): Promise<string> {
   throw new AgentenvError('bad-build', `${dir} has no dist/cli.js`, { exitCode: EXIT.usage });
 }
 
-/** The launcher: builtins only, except asking each `node` on PATH whether it's 22 or newer. */
+/** The launcher: builtins only, except asking each `node` on PATH for its version. */
 export function launcherText(root: string, realRootPath: string, version: string, entry: string): string {
   const dir = buildDir(root, version);
   const own = [...new Set([root, realRootPath])].flatMap((r) => [shq(r), `${shq(r)}/*`]).join('|');
@@ -73,9 +73,8 @@ export function launcherText(root: string, realRootPath: string, version: string
       '  rest=${rest#*:}',
       `  case $e in ''|.|[!/]*|${own}) continue ;; esac`,
       '  [ -f "$e/node" ] && [ -x "$e/node" ] || continue',
-      `  if "$e/node" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 3)' 2>/dev/null; then`,
-      `    exec "$e/node" "$d/${entry}" "$@"`,
-      '  fi',
+      '  v=$("$e/node" -v 2>/dev/null)',
+      `  case $v in v2[2-9].*|v[3-9][0-9].*|v[1-9][0-9][0-9]*) exec "$e/node" "$d/${entry}" "$@" ;; esac`,
       'done',
       `printf '%s\\n' ${shq(NO_NODE_LINE)} >&2`,
       `exit ${NO_NODE_EXIT}`,
@@ -86,7 +85,7 @@ export function launcherText(root: string, realRootPath: string, version: string
 /** The version the launcher in `<root>/bin` runs; null when there is none, or it isn't agentenv's launcher. */
 export async function installedVersion(o: { root?: string; env?: Env } = {}): Promise<string | null> {
   const text = await readTextOrUndefined(launcherFile(rootFrom(o))).catch(() => undefined);
-  const m = /^# agentenv-command (\d+\.\d+\.\d+)$/m.exec(text ?? '');
+  const m = new RegExp(`^${LAUNCHER_MARK}(\\d+\\.\\d+\\.\\d+)$`, 'm').exec(text ?? '');
   return m?.[1] ?? null;
 }
 
@@ -137,14 +136,11 @@ export async function installCommand(o: {
     await ensureDir(path.join(root, 'bin'), 0o755);
     await writeFileAtomic(launcher, text, 0o755);
     // Keep this build and the one before it.
-    const builds = (await fs.readdir(path.join(root, 'libexec')))
+    const older = (await fs.readdir(path.join(root, 'libexec')))
       .map((n) => /^agentenv-(\d+\.\d+\.\d+)$/.exec(n)?.[1])
-      .filter((v): v is string => v !== undefined)
+      .filter((v): v is string => v !== undefined && compareVersions(v, version) < 0)
       .sort((a, b) => compareVersions(b, a));
-    const keep = new Set([version, builds.find((v) => compareVersions(v, version) < 0)].filter(Boolean));
-    for (const v of builds)
-      if (!keep.has(v) && compareVersions(v, version) < 0)
-        await fs.rm(buildDir(root, v), { recursive: true, force: true });
+    for (const v of older.slice(1)) await fs.rm(buildDir(root, v), { recursive: true, force: true });
     return { installed: true, version };
   });
 }
