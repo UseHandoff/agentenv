@@ -181,7 +181,6 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
       );
     }
     const plan = await envFor(res.profile, tools, { base: ctx.env, root: ctx.root, setup });
-    printWarnings(ctx, plan.warnings);
     env = plan.env;
     if (res.passedOver?.length) env.AGENTENV_PROFILE = res.passedOver[0]?.profile ?? res.profile;
   }
@@ -218,7 +217,6 @@ export async function cmdLogin(ctx: Ctx, args: string[]): Promise<number> {
   if (!real)
     throw new AgentenvError('not-found', `${t.bin} is not installed (not found on PATH)`, { exitCode: EXIT.notFound });
   const plan = await envFor(res.profile, id, { base: ctx.env, root: ctx.root, setup });
-  printWarnings(ctx, plan.warnings);
   const label = entryFor(setup, res.profile)?.label;
   ctx.err(
     `agentenv: signing in to ${t.name} for profile "${res.profile}"${label ? ` (${label})` : ''}, folder ${plan.set[t.homeVar] ?? ''}`,

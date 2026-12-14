@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import { AgentenvError, EXIT, type Warning } from './errors.ts';
+import { AgentenvError, EXIT } from './errors.ts';
 import { statOrUndefined } from './fsutil.ts';
 import { SYSTEM } from './paths.ts';
 import { isHandSet } from './resolve.ts';
@@ -20,7 +20,6 @@ export interface EnvPlan {
   kept: string[];
   /** The resulting environment: base minus `unset`, plus `set`. Never an empty managed variable. */
   env: Record<string, string>;
-  warnings: Warning[];
 }
 
 /** Where a created profile's folder for `folder` lives: `<root>/profiles/<name>/<folder>`. */
@@ -105,7 +104,6 @@ export function planEnv(
   const set: Record<string, string> = {};
   const unset = new Set<string>();
   const kept: string[] = [];
-  const warnings: Warning[] = [];
 
   if (profile === SYSTEM) {
     // As if agentenv weren't installed: remove only what agentenv itself exported. A folder
@@ -163,13 +161,13 @@ export function planEnv(
   for (const [k, v] of Object.entries(base)) if (v !== undefined && !unset.has(k)) env[k] = v;
   Object.assign(env, set);
   for (const id of TOOL_IDS) for (const name of managedVars(TOOLS[id])) if (env[name] === '') delete env[name];
-  return { profile, tools: list, set, unset: [...unset], kept, env, warnings };
+  return { profile, tools: list, set, unset: [...unset], kept, env };
 }
 
 /**
  * The environment to run `tool` (or several tools) in `profile`. `base` defaults to process.env; an app passes its
  * own allow-listed environment. A tool folder that is gone (a real folder deleted, or a link whose folder moved)
- * stops it (exit 66): agentenv never makes another one by itself. (`createMissing` is kept for older callers.)
+ * stops it (exit 66): agentenv never makes another one by itself.
  */
 export async function envFor(
   profile: string,
@@ -179,7 +177,6 @@ export async function envFor(
     root?: string;
     /** Your setup as read with loadSetup (read again when missing). */
     setup?: Setup;
-    createMissing?: boolean;
     announceProfile?: boolean;
   } = {},
 ): Promise<EnvPlan> {

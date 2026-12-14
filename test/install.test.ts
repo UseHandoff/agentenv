@@ -92,19 +92,19 @@ describe.skipIf(!POSIX)('installCommand', () => {
   });
 
   it('never replaces a newer build, keeps one previous build, and never writes over a bin/agentenv from elsewhere', async () => {
-    const newer = await makeBuild('0.3.0');
-    const newest = await makeBuild('0.4.0');
+    const newer = await makeBuild('999.0.0');
+    const newest = await makeBuild('999.1.0');
     await installCommand({ root, from: build });
     await installCommand({ root, from: newer });
-    expect(await installedVersion({ root })).toBe('0.3.0');
+    expect(await installedVersion({ root })).toBe('999.0.0');
     expect(await installCommand({ root, from: build })).toEqual({
       installed: false,
       version: VERSION,
       kept: 'newer-installed',
     });
-    expect(await installedVersion({ root })).toBe('0.3.0');
+    expect(await installedVersion({ root })).toBe('999.0.0');
     await installCommand({ root, from: newest });
-    expect((await fs.readdir(path.join(root, 'libexec'))).sort()).toEqual(['agentenv-0.3.0', 'agentenv-0.4.0']);
+    expect((await fs.readdir(path.join(root, 'libexec'))).sort()).toEqual(['agentenv-999.0.0', 'agentenv-999.1.0']);
     // A bin/agentenv someone else put there.
     const other = path.join(base, 'other-root');
     await fs.mkdir(path.join(other, 'bin'), { recursive: true });

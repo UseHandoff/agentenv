@@ -1,4 +1,4 @@
-# Publishes a version tag (v0.2.1) to npm, then makes the GitHub release with the tarball and the Homebrew formula.
+# Publishes a version tag (v0.3.0) to npm, then makes the GitHub release with the tarball and the Homebrew formula.
 # Nothing runs without a tag. Setup and steps: RELEASING.md.
 name: Release
 
