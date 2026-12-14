@@ -67,9 +67,15 @@ export async function cmdPrefix(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(ctx, args, { tool: { type: 'string' } }, 1);
   const tool = values.tool === undefined ? undefined : toolId(ctx, values.tool);
   const { setup } = await load(ctx);
-  const name =
-    positionals[0] ??
-    (await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, ...(tool ? { tool } : {}) })).profile;
+  let name = positionals[0];
+  if (name === undefined) {
+    const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, ...(tool ? { tool } : {}) });
+    if (res.source.kind === 'hand-set') {
+      ctx.out(ctx.env[res.source.variable] ?? ''); // used as it is, whichever profile it belongs to
+      return 0;
+    }
+    name = res.profile;
+  }
   if (name === SYSTEM) {
     const sys = systemFolders(ctx.env);
     if (tool) ctx.out(sys[tool]);

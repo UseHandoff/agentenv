@@ -177,7 +177,11 @@ describe('planEnv', () => {
 
   it('sets the folder, removes (never blanks) credentials, keeps the rest', () => {
     const plan = planEnv(setup(), 'work', 'claude', base, { root: ROOT });
-    expect(plan.set).toEqual({ CLAUDE_CONFIG_DIR: `${ROOT}/profiles/work/claude`, AGENTENV_PROFILE: 'work' });
+    expect(plan.set).toEqual({
+      CLAUDE_CONFIG_DIR: `${ROOT}/profiles/work/claude`,
+      AGENTENV_PROFILE: 'work',
+      AGENTENV_ACTIVE: 'work',
+    });
     expect(plan.env.CLAUDE_CONFIG_DIR).toBe(`${ROOT}/profiles/work/claude`);
     for (const k of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_SECURESTORAGE_CONFIG_DIR']) {
       expect(plan.env).not.toHaveProperty(k);

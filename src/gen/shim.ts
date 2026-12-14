@@ -76,6 +76,17 @@ export function posixStartDir(indent: string): string[] {
     `lw=$PWD`,
     `if [ -n "\${AGENTENV_DIR-}" ]; then`,
     `  case $AGENTENV_DIR in /*) lw=$AGENTENV_DIR ;; *) lw=$PWD/$AGENTENV_DIR ;; esac`,
+    // "." and ".." are worked out on the text, as the command line does: walking up must not go through them.
+    `  case $lw/ in`,
+    `    */./*|*/../*|*//*)`,
+    `      r=$lw; lw=`,
+    `      while [ -n "$r" ]; do`,
+    `        c=\${r%%/*}`,
+    `        case $r in */*) r=\${r#*/} ;; *) r= ;; esac`,
+    `        case $c in ''|.) ;; ..) lw=\${lw%/*} ;; *) lw=$lw/$c ;; esac`,
+    `      done`,
+    `      [ -n "$lw" ] || lw=/ ;;`,
+    `  esac`,
     `  if [ ! -d "$lw" ]; then`,
     `    case $lw in *[[:cntrl:]]*) printf '%s\\n' 'agentenv: AGENTENV_DIR is not a folder' >&2 ;; *) printf 'agentenv: AGENTENV_DIR is not a folder: %s\\n' "$lw" >&2 ;; esac`,
     `    exit 64`,
@@ -217,10 +228,12 @@ export function generateShim(m: ShellModel, tool: ToolId, real: string | undefin
     // `system` means "as if agentenv weren't installed", so a hand-set value wins over it too.
     const { pairs, prefixes } = ownedValuePatterns(m, v);
     L.push(`if [ -n "\${${v}-}" ]; then`, '  case $p in', "    ''|system)", '      own=');
-    L.push('      if [ -n "${AGENTENV_ACTIVE-}" ]; then');
-    if (pairs.length) L.push(`        case "$AGENTENV_ACTIVE|$${v}" in ${pairs.join('|')}) own=1 ;; esac`);
-    L.push(`        case $${v} in ${prefixes.join('|')}) own=1 ;; esac`);
-    L.push('      fi');
+    if (pairs.length)
+      L.push(
+        `      [ -z "\${AGENTENV_ACTIVE-}" ] || case "$AGENTENV_ACTIVE|$${v}" in ${pairs.join('|')}) own=1 ;; esac`,
+      );
+    // agentenv's own folders: marked by AGENTENV_ACTIVE, or "system" was asked for ($p).
+    L.push(`      [ -z "\${AGENTENV_ACTIVE-}$p" ] || case $${v} in ${prefixes.join('|')}) own=1 ;; esac`);
     L.push('      if [ -z "$own" ]; then');
     L.push(`        ${dbg(`${v} is set by hand; running %s with it as-is`, '"$real"')}`);
     L.push('        exec "$real" "$@"');
@@ -306,6 +319,9 @@ export function generateShim(m: ShellModel, tool: ToolId, real: string | undefin
   L.push(`    printf 'agentenv: unknown profile "%s" (set by %s; see: agentenv profiles)\\n' "$p" "$s" >&2`);
   L.push('    exit 64 ;;');
   L.push('esac');
+  // The mark that the folder variable is agentenv's. Without it (a profile was passed over), a nested run of this tool
+  // keeps this folder, wherever it starts.
+  L.push('[ -n "$p0" ] || export AGENTENV_ACTIVE="$p"');
   L.push('export AGENTENV_PROFILE="${p0:-$p}"');
   L.push('exec "$real" "$@"');
   return L.join('\n') + '\n';

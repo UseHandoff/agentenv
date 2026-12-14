@@ -46,7 +46,12 @@ async function pick(
 async function planFor(ctx: Ctx, setup: Setup, res: Resolution, tools: ToolId[]): Promise<EnvPlan> {
   const plan = await envFor(res.profile, tools, { base: ctx.env, root: ctx.root, setup });
   const first = res.passedOver?.[0]?.profile;
-  if (first !== undefined) plan.env.AGENTENV_PROFILE = first;
+  if (first !== undefined) {
+    plan.env.AGENTENV_PROFILE = first;
+    // Not marked as agentenv's: a nested run of this tool then keeps this folder, wherever it starts.
+    if (ctx.env.AGENTENV_ACTIVE) plan.env.AGENTENV_ACTIVE = ctx.env.AGENTENV_ACTIVE;
+    else delete plan.env.AGENTENV_ACTIVE;
+  }
   return plan;
 }
 

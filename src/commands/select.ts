@@ -98,11 +98,6 @@ export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
   const name = positionals[0];
   if (name === undefined) {
     const { setup } = await load(ctx);
-    const rule = (await sameFolderKeys(setup.rules, here))[0];
-    if (rule !== undefined) {
-      ctx.out(`${setup.rules[rule]} (folder rule for ${rule})`);
-      return 0;
-    }
     const res = await resolveProfile(ctx.cwd, { env: { ...ctx.env, AGENTENV_PROFILE: '' }, root: ctx.root, setup });
     printWarnings(
       ctx,
@@ -119,6 +114,16 @@ export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
   if (values['no-file']) {
     await commit(ctx, async (s) => {
       assertKnown(s, name);
+      // An approved .agentenv here is looked at before a rule, so the rule would change nothing.
+      const pin = await readPin(ctx.physicalCwd);
+      if (pin.kind === 'ok' && pin.name !== name) {
+        const approved = await sameFolderKeys(s.trusted, here);
+        if (approved.some((d) => s.trusted[d] === pin.name))
+          throw new AgentenvError('pin-wins', `${pin.file} says "${pin.name}", and it wins over a folder rule here`, {
+            exitCode: EXIT.usage,
+            hint: `change it: agentenv local ${name}; or take it out first: agentenv local --unset`,
+          });
+      }
       await dropSameFolder(s.rules, here);
       for (const d of here) s.rules[d] = name;
     });

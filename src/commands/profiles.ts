@@ -222,9 +222,7 @@ export async function cmdProfiles(ctx: Ctx, args: string[]): Promise<number> {
   }
   const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup });
   if (values.json) {
-    ctx.out(
-      JSON.stringify({ current: res.profile, global: setup.global ?? SYSTEM, profiles: listProfiles(setup) }, null, 2),
-    );
+    ctx.out(JSON.stringify({ current: res.profile, global: setup.global ?? SYSTEM, profiles: list }, null, 2));
     return 0;
   }
   const origin = ` (${describeSource(res.source)})`;

@@ -50,18 +50,19 @@ export interface Resolution {
 export const HAND_SET = '(hand-set)';
 
 /**
- * True when the tool's folder variable is set, non-empty, and not a value agentenv's hook exported.
- * The hook marks its exports with AGENTENV_ACTIVE; with that marker, a value is agentenv's own when
+ * True when the tool's folder variable is set, non-empty, and not a value agentenv exported.
+ * The hook, the shims and `exec` mark their exports with AGENTENV_ACTIVE; with that marker, a value is agentenv's own when
  * it is the active profile's folder, or any folder under `<root>/profiles/` (so a value exported
  * before a `rename` or `remove` still counts as agentenv's). `roots`: the spellings of the agentenv
- * root (default: the setup's own, as configured and with symlinks resolved).
+ * root (default: the setup's own, as configured and with symlinks resolved). With AGENTENV_PROFILE=system a folder
+ * under `profiles/` is never yours, marked or not.
  */
 export function isHandSet(setup: Setup, tool: ToolId, env: Env, opts: { roots?: readonly string[] } = {}): boolean {
   const value = env[TOOLS[tool].homeVar];
   if (value === undefined || value === '') return false;
   const active = env.AGENTENV_ACTIVE;
-  if (active) {
-    if (entryFor(setup, active)?.tools[tool]?.dir === value) return false;
+  if (active && entryFor(setup, active)?.tools[tool]?.dir === value) return false;
+  if (active || env.AGENTENV_PROFILE === SYSTEM) {
     for (const r of opts.roots ?? [setup.root, setup.realRoot])
       if (value.startsWith(path.join(r, 'profiles') + path.sep)) return false;
   }

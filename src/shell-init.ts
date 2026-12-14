@@ -88,38 +88,47 @@ export function blockText(shell: InitShell, root: string, home: string): string 
   );
 }
 
-/** A line, outside the block, that already loads agentenv's hook (the README's `source …`, `agentenv init -`). */
+/** A line that already loads agentenv's hook (the README's `source …`, `agentenv init -`), in a file without the block. */
 function ownLine(text: string): boolean {
-  let inBlock = false;
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
-    if (line === BLOCK_START) inBlock = true;
-    if (!inBlock && !line.startsWith('#')) {
-      if (/shell\/agentenv\.(zsh|bash|fish)\b/.test(line) || /\bagentenv init -(\s|["')]|$)/.test(line)) return true;
-    }
-    if (line === BLOCK_END) inBlock = false;
-  }
-  return false;
+  return text
+    .split('\n')
+    .map((l) => l.trim())
+    .some(
+      (l) =>
+        !l.startsWith('#') && (/shell\/agentenv\.(zsh|bash|fish)\b/.test(l) || /\bagentenv init -(\s|["')]|$)/.test(l)),
+    );
 }
 
-/** Where the block is: the index of its first character and just past its end line (with its newline), or null. */
+/**
+ * A startup file's bytes, one character each, so every byte agentenv doesn't change is written back as it was whatever
+ * the file's encoding. Undefined: there is no file. Throws when it can't be read.
+ */
+async function readStartup(file: string): Promise<string | undefined> {
+  return (await statOrUndefined(file)) ? fs.readFile(file, 'latin1') : undefined;
+}
+
+/**
+ * Where the block is: the index of its first character and just past its end line (with its newline), or null. From the
+ * last start line before an end line, so a start line that lost its end never takes your own lines with it.
+ */
 function findBlock(text: string): { start: number; end: number } | null {
   const lines = text.split('\n');
   let pos = 0;
   let start = -1;
   for (const line of lines) {
     const next = pos + line.length + 1;
-    if (start < 0 && line.trim() === BLOCK_START) start = pos;
+    if (line.trim() === BLOCK_START) start = pos;
     else if (start >= 0 && line.trim() === BLOCK_END) return { start, end: Math.min(next, text.length) };
     pos = next;
   }
   return null;
 }
 
+/** Writes what readStartup read (changed). */
 async function writeKeepingMode(file: string, text: string): Promise<void> {
   const target = await realpathOrSelf(file);
   const st = await statOrUndefined(target);
-  await writeFileAtomic(target, text, st ? st.mode & 0o777 : 0o644);
+  await writeFileAtomic(target, Buffer.from(text, 'latin1'), st ? st.mode & 0o777 : 0o644);
 }
 
 /** Why the startup file shouldn't be written, if it shouldn't (someone else's file, a read-only one). */
@@ -160,9 +169,14 @@ export async function initShell(o: {
   const sh = shellOf(o.shell);
   if (!sh) return { file: null, changed: false, fallback: pathLine(root, o.home) };
   const file = await startupFileFor(sh, o.home, env);
-  const block = blockText(sh, root, o.home);
+  const block = Buffer.from(blockText(sh, root, o.home)).toString('latin1');
   const fallback = loadLine(sh, root, o.home);
-  const text = (await readTextOrUndefined(file).catch(() => undefined)) ?? '';
+  let text: string;
+  try {
+    text = (await readStartup(file)) ?? '';
+  } catch {
+    return { file, changed: false, fallback }; // never write over what can't be read
+  }
   const found = findBlock(text);
   let next: string;
   if (found) {
@@ -188,13 +202,14 @@ export async function initShell(o: {
 /**
  * `agentenv init --remove`: takes the marked block out (and the blank line `init` put before it), nothing else. With
  * ZDOTDIR set, a block left in ~/.zshrc (written before ZDOTDIR was known) is found and taken out too, and so is one in
- * any of bash's startup files (which one `init` uses depends on the ones there were).
+ * any of bash's startup files (which one `init` uses depends on the ones there were). `stuck`: why a block is still
+ * there (a file that can't be written).
  */
 export async function removeShellInit(o: {
   home: string;
   shell: string;
   env?: Env;
-}): Promise<{ file: string | null; changed: boolean }> {
+}): Promise<{ file: string | null; changed: boolean; stuck?: string }> {
   const sh = shellOf(o.shell);
   if (!sh) return { file: null, changed: false };
   const env = o.env ?? {};
@@ -203,27 +218,23 @@ export async function removeShellInit(o: {
   for (const f of sh === 'zsh' ? ['.zshrc'] : sh === 'bash' ? [...BASH_LOGIN_FILES, '.bashrc'] : [])
     places.add(path.join(o.home, f));
   let result: { file: string; changed: boolean } | undefined;
+  let stuck: string | undefined;
   for (const file of places) {
-    const text = await readTextOrUndefined(file).catch(() => undefined);
+    const text = await readStartup(file).catch(() => undefined);
     const found = text === undefined ? null : findBlock(text);
     if (text === undefined || !found) continue;
-    const r = await removeBlock(file, text, found);
-    if (!result || (r.changed && !result.changed)) result = r;
+    const why = await unwritable(file);
+    if (why) stuck ??= why;
+    else await removeBlock(file, text, found);
+    if (!result || (!why && !result.changed)) result = { file, changed: !why };
   }
-  return result ?? { file: first, changed: false };
+  return { ...(result ?? { file: first, changed: false }), ...(stuck !== undefined && { stuck }) };
 }
 
-async function removeBlock(
-  file: string,
-  text: string,
-  found: { start: number; end: number },
-): Promise<{ file: string; changed: boolean }> {
+async function removeBlock(file: string, text: string, found: { start: number; end: number }): Promise<void> {
   let start = found.start;
   if (start >= 2 && text.slice(start - 2, start) === '\n\n' && found.end >= text.length) start -= 1;
-  const next = text.slice(0, start) + text.slice(found.end);
-  if (await unwritable(file)) return { file, changed: false };
-  await writeKeepingMode(file, next);
-  return { file, changed: true };
+  await writeKeepingMode(file, text.slice(0, start) + text.slice(found.end));
 }
 
 /** Whether the login shell's startup file loads agentenv's hook: the block, a line of its own, none; or no hook. */

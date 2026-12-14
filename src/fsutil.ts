@@ -47,7 +47,7 @@ export async function readTextOrUndefined(p: string): Promise<string | undefined
  * Writes a file atomically: a temp file in the same folder, then a rename, so readers
  * (including a running shim) never see half a file.
  */
-export async function writeFileAtomic(file: string, data: string, mode = 0o600): Promise<void> {
+export async function writeFileAtomic(file: string, data: string | Buffer, mode = 0o600): Promise<void> {
   const dir = path.dirname(file);
   const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
   try {

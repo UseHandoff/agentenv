@@ -260,7 +260,7 @@ export async function renameProfile(
       });
     if (e.aliasOf !== undefined) {
       await fs.symlink(e.aliasOf, pto);
-      await dropName(root, from);
+      if (o.alias === false) await dropName(root, from);
     } else {
       await fs.mkdir(pto, { mode: 0o700 });
       for (const entry of ENTRY_FOLDERS) {

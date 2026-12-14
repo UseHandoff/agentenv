@@ -5,7 +5,17 @@ import { migrate } from '../migrate.ts';
 import { homeFrom } from '../paths.ts';
 import { isHandSet } from '../resolve.ts';
 import { hookText, shellModel, SHELLS, shimsDir, shPlugins, type Shell } from '../rehash.ts';
-import { initShell, loadLine, pathLine, removeShellInit, shellOf, startupFileFor, tildePath } from '../shell-init.ts';
+import {
+  BLOCK_END,
+  BLOCK_START,
+  initShell,
+  loadLine,
+  pathLine,
+  removeShellInit,
+  shellOf,
+  startupFileFor,
+  tildePath,
+} from '../shell-init.ts';
 import { ensureRoot, ensureStub } from '../store.ts';
 import { allCredentialVars, FLAGGED_ENV, TOOL_IDS, TOOLS } from '../tools.ts';
 import { load, note, parse, regenerate, shq, table, usage, type Ctx } from './context.ts';
@@ -38,10 +48,13 @@ export async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
   if (values.remove) {
     if (!shell) throw usage('give the shell (zsh, bash or fish): $SHELL is not one of them', ctx.command);
     const r = await removeShellInit({ home, shell, env: ctx.env });
-    ctx.out(
-      r.changed ? `Took agentenv's block out of ${r.file ?? ''}.` : `There was no agentenv block in ${r.file ?? ''}.`,
+    if (r.changed) ctx.out(`Took agentenv's block out of ${r.file ?? ''}.`);
+    else if (r.stuck === undefined) ctx.out(`There was no agentenv block in ${r.file ?? ''}.`);
+    if (r.stuck === undefined) return 0;
+    ctx.err(
+      `agentenv: ${r.stuck}, so agentenv's block is still in it. Delete the lines from "${BLOCK_START}" to "${BLOCK_END}" yourself.`,
     );
-    return 0;
+    return 1;
   }
   await ensureRoot(ctx.root);
   const { setup, exists } = await load(ctx);

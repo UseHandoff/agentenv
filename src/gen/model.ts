@@ -120,6 +120,7 @@ export function buildShellModel(setup: Setup, opts: ModelOptions): ShellModel {
       const plan = planEnv(setup, name, id, {}, { root: opts.realRoot });
       const set = { ...plan.set };
       delete set.AGENTENV_PROFILE;
+      delete set.AGENTENV_ACTIVE;
       sp.set[id] = set;
       sp.unset[id] = plan.unset;
       sp.dirs[id] = tf.dir;

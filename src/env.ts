@@ -12,7 +12,7 @@ import type { Env } from './types.ts';
 export interface EnvPlan {
   profile: string;
   tools: ToolId[];
-  /** Variables set (folder variables and AGENTENV_PROFILE). */
+  /** Variables set (folder variables, AGENTENV_PROFILE and AGENTENV_ACTIVE). */
   set: Record<string, string>;
   /** Variables removed (never blanked). The full list, whether or not they were present. */
   unset: string[];
@@ -105,9 +105,10 @@ export function planEnv(
     // variable you set by hand stays, exactly as it would without agentenv.
     const ids = list.length ? list : [...TOOL_IDS];
     const roots = [opts.root];
+    const asked = { ...base, AGENTENV_PROFILE: SYSTEM };
     for (const id of ids) {
       const t = TOOLS[id];
-      if (!(setup.settings.respectHandSetEnv && isHandSet(setup, id, base, { roots }))) unset.add(t.homeVar);
+      if (!(setup.settings.respectHandSetEnv && isHandSet(setup, id, asked, { roots }))) unset.add(t.homeVar);
       if (id === 'claude' && ownConsoleValue(setup, opts.root, base[CONSOLE_VAR])) unset.add(CONSOLE_VAR);
     }
     set.AGENTENV_PROFILE = SYSTEM;
@@ -142,6 +143,7 @@ export function planEnv(
       for (const name of AGENTENV_STATE_ENV) unset.add(name);
     } else {
       set.AGENTENV_PROFILE = profile;
+      set.AGENTENV_ACTIVE = profile; // the folder variables are agentenv's, not set by hand
     }
   }
   for (const k of Object.keys(set)) unset.delete(k);

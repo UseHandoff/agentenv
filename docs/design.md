@@ -166,6 +166,7 @@ case $p in
   system) unset CLAUDE_CONFIG_DIR; export AGENTENV_PROFILE="${p0:-system}"; exec "$real" "$@" ;;
   *) printf 'agentenv: unknown profile "%s" (set by %s; …)\n' "$p" "$s" >&2; exit 64 ;;
 esac
+[ -n "$p0" ] || export AGENTENV_ACTIVE="$p"
 export AGENTENV_PROFILE="${p0:-$p}"
 exec "$real" "$@"
 ```
@@ -219,7 +220,9 @@ bash, on macOS, the first of `~/.bash_profile`, `~/.bash_login` and `~/.profile`
 
 Rules for every tool and every non-`system` profile:
 
-- **Set** the tool's folder variable to the entry's exact text (section 9), and `AGENTENV_PROFILE=<name>`.
+- **Set** the tool's folder variable to the entry's exact text (section 9), `AGENTENV_PROFILE=<name>`, and
+  `AGENTENV_ACTIVE=<name>`, which marks the folder variable as agentenv's: asking for `system` in a nested run then
+  takes it out. (Not when a profile was passed over: a nested run of the tool keeps its folder.)
 - **Remove** (unset, never blank) the tool's credential variables, unless the profile's `keep-env` lists them. The
   values come from your own environment; agentenv never stores keys.
 - **Always remove** the variables that redirect account state: `CLAUDE_SECURESTORAGE_CONFIG_DIR`, `CODEX_SQLITE_HOME`.
