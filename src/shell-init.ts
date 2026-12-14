@@ -57,6 +57,19 @@ export function homeSpelled(p: string, home: string): string {
   return `'${p.replaceAll("'", `'\\''`)}'`;
 }
 
+/** `p` as people write it: "~/…" when it is under your home folder. For messages, never for a file. */
+export function tildePath(p: string, home: string): string {
+  return p !== home && isInside(p, home) ? path.join('~', path.relative(home, p)) : p;
+}
+
+/** The line that puts the shims and the command on PATH without the hook (sh syntax). */
+export function pathLine(root: string, home: string): string {
+  const [shims, bin] = ['shims', 'bin'].map((d) => homeSpelled(path.join(root, d), home)) as [string, string];
+  return shims.startsWith('"') && bin.startsWith('"')
+    ? `export PATH=${shims.slice(0, -1)}:${bin.slice(1, -1)}:$PATH"`
+    : `export PATH=${shims}:${bin}:"$PATH"`;
+}
+
 /** The line that loads the hook, in the shell's own syntax. */
 export function loadLine(shell: InitShell, root: string, home: string): string {
   const file = homeSpelled(path.join(root, 'shell', `agentenv.${shell}`), home);
@@ -145,13 +158,7 @@ export async function initShell(o: {
   const env = o.env ?? {};
   const root = rootFrom({ ...(o.root && { root: o.root }), env: { ...env, HOME: o.home } });
   const sh = shellOf(o.shell);
-  if (!sh) {
-    const shims = homeSpelled(path.join(root, 'shims'), o.home);
-    const bin = homeSpelled(path.join(root, 'bin'), o.home);
-    const join = (a: string, b: string) =>
-      a.startsWith('"') && b.startsWith('"') ? `${a.slice(0, -1)}:${b.slice(1, -1)}:$PATH"` : `${a}:${b}:"$PATH"`;
-    return { file: null, changed: false, fallback: `export PATH=${join(shims, bin)}` };
-  }
+  if (!sh) return { file: null, changed: false, fallback: pathLine(root, o.home) };
   const file = await startupFileFor(sh, o.home, env);
   const block = blockText(sh, root, o.home);
   const fallback = loadLine(sh, root, o.home);

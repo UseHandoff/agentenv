@@ -11,9 +11,9 @@ import { change } from './change.ts';
 import { AgentenvError, EXIT } from './errors.ts';
 import { sameFolderKeys } from './folders.ts';
 import { lstatOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.ts';
-import { assertShellSafePath, homeFrom, isInside, SYSTEM, toolFolderReason } from './paths.ts';
+import { assertShellSafePath, homeFrom, isInside, toolFolderReason } from './paths.ts';
 import { PIN_FILE, readPin } from './pin.ts';
-import type { Setup } from './setup-model.ts';
+import { assertKnown, type Setup } from './setup-model.ts';
 import { readLayout, realRoot, rootFrom } from './store.ts';
 import { TOOL_IDS, TOOLS } from './tools.ts';
 import type { Env } from './types.ts';
@@ -22,6 +22,8 @@ export interface LocalOptions {
   root?: string;
   /** For HOME (the tool-folder check) and AGENTENV_ROOT when `root` isn't given. */
   env?: Env;
+  /** false: the caller regenerates the shims itself (default true, when the root has shims). */
+  rehash?: boolean;
   /** Other spellings of the folder to record too (the CLI adds $PWD's). The real path and `dir` always are. */
   spellings?: readonly string[];
 }
@@ -56,15 +58,6 @@ export async function protectedFolder(
   return undefined;
 }
 
-function assertKnownProfile(setup: Setup, name: string): void {
-  if (name !== SYSTEM && !Object.hasOwn(setup.profiles, name)) {
-    throw new AgentenvError('unknown-profile', `unknown profile "${name}"`, {
-      exitCode: EXIT.unknownProfile,
-      hint: 'see: agentenv profiles',
-    });
-  }
-}
-
 /**
  * `agentenv local <name>` as a library: writes `<dir>/.agentenv` naming `name` (`system` too) and approves it.
  * Refuses a folder agentenv never writes in ('protected-folder'), a `.agentenv` that is a folder ('pin-is-dir') or not
@@ -84,9 +77,9 @@ export async function pinFolder(
   const physical = await realpathOrSelf(path.resolve(dir));
   const here = await spellingsOf(dir, opts.spellings);
   const file = path.join(physical, PIN_FILE);
-  const done = await change({ root, ...(opts.env && { env: opts.env }) }, async (s) => {
-    assertKnownProfile(s, name);
-    const reason = await protectedFolder(s, physical, { root, ...(opts.env && { env: opts.env }) });
+  const done = await change({ root, env: opts.env, rehash: opts.rehash }, async (s) => {
+    assertKnown(s, name);
+    const reason = await protectedFolder(s, physical, { root, env: opts.env });
     if (reason) {
       throw new AgentenvError('protected-folder', `not writing ${file}: ${reason}`, {
         exitCode: EXIT.usage,
@@ -140,7 +133,7 @@ export async function unpinFolder(
   const current = await readLayout(root);
   const trustedNow = (await sameFolderKeys(current.trusted, here)).filter((k) => current.trusted[k] === name);
   if (!trustedNow.length) return { changed: false, removedFile: false, setup: current };
-  const done = await change({ root, ...(opts.env && { env: opts.env }) }, async (s) => {
+  const done = await change({ root, env: opts.env, rehash: opts.rehash }, async (s) => {
     const trusted = (await sameFolderKeys(s.trusted, here)).filter((k) => s.trusted[k] === name);
     const pin = await readPin(physical);
     const removeFile = pin.kind === 'ok' && pin.name === name && trusted.length > 0;

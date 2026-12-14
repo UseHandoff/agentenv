@@ -133,7 +133,7 @@ export function parse<O extends Options>(ctx: Ctx, args: string[], options: O, m
     parsed = parseArgs({ args, options, allowPositionals: true, strict: true });
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    const opt = /'(-[^' ]*)/.exec((e as Error).message)?.[1];
+    const opt = /'(?:-\w, )?(-[^' ,]*)/.exec((e as Error).message)?.[1];
     if (code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION' && opt)
       throw usage(`unknown option ${opt} for "${ctx.command}"`, ctx.command);
     if (code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE' && opt)
@@ -183,7 +183,7 @@ export async function regenerate(ctx: Ctx, opts: { refresh?: boolean } = {}): Pr
 
 /** Makes a change under the lock (an old setup moves to folders first), then regenerates shims and hook files. */
 export async function commit<T>(ctx: Ctx, fn: (setup: Setup) => Promise<T>): Promise<{ value: T; setup: Setup }> {
-  const done = await change({ root: ctx.root, env: ctx.env }, fn, { rehash: false });
+  const done = await change({ root: ctx.root, env: ctx.env, rehash: false }, fn);
   await regenerate(ctx);
   return done;
 }

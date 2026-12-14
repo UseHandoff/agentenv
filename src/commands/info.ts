@@ -11,12 +11,11 @@ import { systemFolders } from '../profiles.ts';
 import { shimsDir } from '../rehash.ts';
 import { describeSource, resolveProfile } from '../resolve.ts';
 import { listProfiles, toolFolder } from '../setup.ts';
-import { entryFor } from '../setup-model.ts';
+import { assertKnown, entryFor } from '../setup-model.ts';
 import { profilePath, realRoot } from '../store.ts';
 import { describeSignIn, neutralDir, toolSignIn, type SignInStatus } from '../status.ts';
 import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
 import { load, note, parse, staleNote, table, usage, type Ctx } from './context.ts';
-import { assertKnown } from './profiles.ts';
 import { toolBinary } from './run.ts';
 
 /** `agentenv which [tool]`: like `rbenv which`, the path of the binary that `claude` (or codex) runs. */

@@ -2,43 +2,18 @@ import path from 'node:path';
 
 import { AgentenvError, EXIT } from '../errors.ts';
 import { migrate } from '../migrate.ts';
-import { homeFrom, isInside } from '../paths.ts';
+import { homeFrom } from '../paths.ts';
 import { isHandSet } from '../resolve.ts';
-import { hookFile, hookText, shellModel, shimsDir, shPlugins, type Shell } from '../rehash.ts';
-import { initShell, loadLine, removeShellInit, shellOf, startupFileFor } from '../shell-init.ts';
-import { ensureRoot, ensureStub, readConfigFile, realRoot } from '../store.ts';
+import { hookText, shellModel, SHELLS, shimsDir, shPlugins, type Shell } from '../rehash.ts';
+import { initShell, loadLine, pathLine, removeShellInit, shellOf, startupFileFor, tildePath } from '../shell-init.ts';
+import { ensureRoot, ensureStub, realRoot } from '../store.ts';
 import { allCredentialVars, FLAGGED_ENV, TOOL_IDS, TOOLS } from '../tools.ts';
-import type { Env } from '../types.ts';
 import { load, note, parse, regenerate, shq, table, usage, type Ctx } from './context.ts';
 import { runHooks } from './run.ts';
 
-/** The shell you log in with ($SHELL), if agentenv has a hook for it. */
-export function loginShell(env: Env): Shell | undefined {
-  return shellOf(env.SHELL ?? '');
-}
-
-/** The startup file to put the hook line in (for messages). macOS terminals start bash as a login shell. */
-export function startupFile(shell: Shell): string {
-  if (shell === 'zsh') return '~/.zshrc';
-  if (shell === 'fish') return '~/.config/fish/config.fish';
-  return process.platform === 'darwin' ? '~/.bash_profile' : '~/.bashrc';
-}
-
-/** `p` written as "$HOME/…" when it is under your home folder (so the line works in shared dotfiles). */
-export function homePath(p: string, env: Env): string {
-  const home = homeFrom(env);
-  const rel = path.relative(home, p);
-  if (rel !== '' && isInside(p, home) && /^[A-Za-z0-9._/-]+$/.test(rel)) return `"$HOME/${rel}"`;
-  return shq(p);
-}
-
-export function sourceLine(root: string, shell: Shell, env: Env): string {
-  return `source ${homePath(hookFile(root, shell), env)}`;
-}
-
 /** The shell an `init` call means: its argument, else $SHELL. */
 function shellArg(ctx: Ctx, arg: string | undefined): Shell | undefined {
-  if (arg === undefined) return loginShell(ctx.env);
+  if (arg === undefined) return shellOf(ctx.env.SHELL ?? '');
   const s = shellOf(arg);
   if (!s) throw usage(`agentenv has no hook for "${arg}" (zsh, bash or fish)`, ctx.command);
   return s;
@@ -59,6 +34,7 @@ export async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
   );
   const shell = shellArg(ctx, positionals[0]);
   const home = homeFrom(ctx.env);
+  const startup = async (s: Shell) => tildePath(await startupFileFor(s, home, ctx.env), home);
   if (values.remove) {
     if (!shell) throw usage('give the shell (zsh, bash or fish): $SHELL is not one of them', ctx.command);
     const r = await removeShellInit({ home, shell, env: ctx.env });
@@ -68,8 +44,8 @@ export async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
     return 0;
   }
   await ensureRoot(ctx.root);
-  if ((await readConfigFile(ctx.root)).kind === 'none') await ensureStub(ctx.root);
   const { setup, exists } = await load(ctx);
+  await ensureStub(ctx.root);
   if (dash) {
     if (!shell) throw usage('give the shell (zsh, bash or fish): $SHELL is not one of them', ctx.command);
     if (!values['no-rehash']) await regenerate(ctx);
@@ -104,28 +80,28 @@ export async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
       ctx.out(`  ${res.fallback ?? loadLine(shell, ctx.root, home)}`);
     }
     if (res.changed || res.already === 'block') ctx.out('To take it out again: agentenv init --remove');
-    if (shell === 'fish') ctx.out('(The fish hook is experimental: it has not run in CI yet.)');
+    if (shell === 'fish') ctx.out('(The fish hook is experimental.)');
   } else if (shell) {
     ctx.out(
-      `Add this line at the end of ${startupFile(shell)}, after anything that changes PATH, then open a new terminal:`,
+      `Add this line at the end of ${await startup(shell)}, after anything that changes PATH, then open a new terminal:`,
     );
-    ctx.out(`  ${sourceLine(ctx.root, shell, ctx.env)}`);
+    ctx.out(`  ${loadLine(shell, ctx.root, home)}`);
     if (shell === 'bash' && process.platform === 'darwin')
-      ctx.out('  (macOS terminals start bash as a login shell, which reads ~/.bash_profile, not ~/.bashrc.)');
+      ctx.out("  (macOS terminals start bash as a login shell, which doesn't read ~/.bashrc.)");
     ctx.out('Or let agentenv add it: agentenv init');
   } else {
     ctx.out('Add one line at the end of your shell startup file, after anything that changes PATH:');
     for (const line of table(
-      (['zsh', 'bash', 'fish'] as const).map((s) => [
-        `  ${s}${s === 'fish' ? ' (experimental)' : ''}`,
-        startupFile(s),
-        sourceLine(ctx.root, s, ctx.env),
-      ]),
+      await Promise.all(
+        SHELLS.map(async (s) => [
+          `  ${s}${s === 'fish' ? ' (experimental)' : ''}`,
+          await startup(s),
+          loadLine(s, ctx.root, home),
+        ]),
+      ),
     ))
       ctx.out(line);
-    const shims = homePath(shimsDir(ctx.root), ctx.env);
-    const pathLine = shims.startsWith('"') ? `${shims.slice(0, -1)}:$PATH"` : `${shims}:"$PATH"`;
-    ctx.out(`Or, shims only (no "agentenv shell"): export PATH=${pathLine}`);
+    ctx.out(`Or, shims only (no "agentenv shell"): ${pathLine(ctx.root, home)}`);
     ctx.out('Or let agentenv add it for your shell: agentenv init zsh (or bash, fish)');
   }
 

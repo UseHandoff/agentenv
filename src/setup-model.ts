@@ -3,14 +3,15 @@
  * profile, approved `.agentenv` files, folder rules, folder labels and settings. Every library function that used to
  * take a `Config` takes a `Setup`; how it's stored on disk is the storage's business, never the caller's.
  *
- * This file only holds the types and the bridge to the `config.json` storage (`format: 'config-v1'`): reading a
- * Config into a Setup, and a Setup back into the Config it came from (or an equivalent one). No disk access here.
+ * This file only holds the types, lookups by name, and reading an old `config.json` into a Setup (`format:
+ * 'config-v1'`). No disk access here.
  */
 import path from 'node:path';
 
+import { AgentenvError, EXIT } from './errors.ts';
 import type { Config, ProfileConfig, ToolConfig } from './legacy.ts';
-import { isInside } from './paths.ts';
-import { CREDENTIAL_ENV, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import { isInside, SYSTEM } from './paths.ts';
+import { CONSOLE_FOLDER, CREDENTIAL_ENV, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 
 /** A tool folder in a profile: one the profile holds itself, or a folder kept elsewhere that it links to. */
 export type EntryKind = 'real' | 'link';
@@ -62,19 +63,16 @@ export interface MigrationReport {
   stopped?: string;
 }
 
-/** The Config each Setup read from config.json came from, so it goes back exactly (unknown keys included). */
-const CONFIGS = new WeakMap<Setup, Config>();
-
 /** A folder this root made for a profile (`<realRoot>/profiles/<name>/<tool>`), not one kept elsewhere. */
 function kindOf(dir: string, realRoot: string): EntryKind {
   return isInside(dir, path.join(realRoot, 'profiles')) ? 'real' : 'link';
 }
 
-/** The Console folder of a profile's Claude folder when it keeps one (today's isolateConsoleProfiles). */
-function consoleDirOf(tc: ToolConfig, realRoot: string, name: string): string {
+/** The Console folder a config.json profile used (stored, else next to its created Claude folder, else derived). */
+export function consoleDirOf(tc: ToolConfig, realRoot: string, name: string): string {
   if (tc.consoleDir) return tc.consoleDir;
-  if (isInside(tc.dir, path.join(realRoot, 'profiles'))) return path.join(path.dirname(tc.dir), 'anthropic');
-  return path.join(realRoot, 'profiles', name, 'anthropic');
+  if (isInside(tc.dir, path.join(realRoot, 'profiles'))) return path.join(path.dirname(tc.dir), CONSOLE_FOLDER);
+  return path.join(realRoot, 'profiles', name, CONSOLE_FOLDER);
 }
 
 /** A config.json profile as a Setup entry. `auth: "api-key"` reads as that tool's credential variables kept. */
@@ -101,14 +99,14 @@ function entryOf(name: string, p: ProfileConfig, realRoot: string): ProfileEntry
   };
 }
 
-/** A config.json as a Setup (format 'config-v1'); the Config is kept for configOf. */
+/** A config.json as a Setup (format 'config-v1'). */
 export function setupFromConfig(config: Config, root: string, realRoot: string): Setup {
   const profiles: Record<string, ProfileEntry> = {};
   for (const name of Object.keys(config.profiles).sort()) {
     const p = config.profiles[name];
     if (p) profiles[name] = entryOf(name, p, realRoot);
   }
-  const setup: Setup = {
+  return {
     format: 'config-v1',
     root,
     realRoot,
@@ -122,51 +120,23 @@ export function setupFromConfig(config: Config, root: string, realRoot: string):
       respectHandSetEnv: config.settings.respectHandSetEnv,
     },
   };
-  CONFIGS.set(setup, config);
-  return setup;
 }
 
-/**
- * The Config a Setup stands for: the one it was read from, else one built from it. An alias can't be said in a
- * config.json: it's left out (a resolve that names it finds no profile).
- */
-export function configOf(setup: Setup): Config {
-  const kept = CONFIGS.get(setup);
-  if (kept) return kept;
-  const profiles: Record<string, ProfileConfig> = {};
-  for (const [name, e] of Object.entries(setup.profiles)) {
-    if (e.aliasOf !== undefined) continue;
-    const tools: Partial<Record<ToolId, ToolConfig>> = {};
-    let adopted = false;
-    for (const id of TOOL_IDS) {
-      const tf = e.tools[id];
-      if (!tf) continue;
-      const tc: ToolConfig = { dir: tf.dir };
-      if (tf.kind === 'link') adopted = true;
-      if (id === 'claude' && e.console) {
-        tc.isolateConsoleProfiles = true;
-        tc.consoleDir = e.console.dir;
-      }
-      tools[id] = tc;
-    }
-    profiles[name] = {
-      tools,
-      ...(adopted && { adopted: true }),
-      ...(e.label !== undefined && { label: e.label }),
-      ...(e.keepEnv.length > 0 && { keepEnv: [...e.keepEnv] }),
-    };
-  }
-  const config: Config = {
-    version: 1,
-    ...(setup.global !== undefined && { global: setup.global }),
-    profiles,
-    trusted: { ...setup.trusted },
-    rules: { ...setup.rules },
-    labels: { ...setup.labels },
-    settings: { ...setup.settings },
-  };
-  CONFIGS.set(setup, config);
-  return config;
+/** True for `system` and for every name in `profiles/` (aliases and broken entries too). */
+export function isKnown(setup: Setup, name: string): boolean {
+  return name === SYSTEM || Object.hasOwn(setup.profiles, name);
+}
+
+/** The error for a name that isn't a profile (`origin`: what named it). */
+export function unknownProfile(name: string, origin?: string): AgentenvError {
+  return new AgentenvError('unknown-profile', `unknown profile "${name}"${origin ? ` (${origin})` : ''}`, {
+    exitCode: EXIT.unknownProfile,
+    hint: 'see: agentenv profiles',
+  });
+}
+
+export function assertKnown(setup: Setup, name: string): void {
+  if (!isKnown(setup, name)) throw unknownProfile(name);
 }
 
 /** The entry a name runs as: the profile itself, or the one an alias names (one step, never a loop). */

@@ -5,15 +5,14 @@
 
 export type ToolId = 'claude' | 'codex';
 
+/** The Console folder's name in a profile (ANTHROPIC_CONFIG_DIR). */
+export const CONSOLE_FOLDER = 'anthropic';
+
 export interface OptionalVar {
   /** Variable to set, e.g. ANTHROPIC_CONFIG_DIR. */
   name: string;
   /** Profile subfolder it points at, e.g. "anthropic". */
   folder: string;
-  /** Per-tool option in config.json that turns it on, e.g. "isolateConsoleProfiles". */
-  option: 'isolateConsoleProfiles';
-  /** Per-tool key in config.json that stores the folder once chosen, so `rename` never moves it. */
-  dirKey: 'consoleDir';
 }
 
 export interface ToolDef {
@@ -68,9 +67,7 @@ const claude: ToolDef = {
   bin: 'claude',
   homeVar: 'CLAUDE_CONFIG_DIR',
   folder: 'claude',
-  optionalVars: [
-    { name: 'ANTHROPIC_CONFIG_DIR', folder: 'anthropic', option: 'isolateConsoleProfiles', dirKey: 'consoleDir' },
-  ],
+  optionalVars: [{ name: 'ANTHROPIC_CONFIG_DIR', folder: CONSOLE_FOLDER }],
   // Checked against Claude Code 2.1.325: its own credential list, its provider table and its
   // token file-descriptor variables (test/unit.test.ts keeps the reviewed list).
   credentialEnv: [
@@ -164,6 +161,12 @@ function deepFreeze<T>(value: T): T {
 export const TOOLS: Readonly<Record<ToolId, ToolDef>> = deepFreeze({ claude, codex });
 
 export const TOOL_IDS: readonly ToolId[] = Object.freeze(['claude', 'codex'] as ToolId[]);
+
+/** The entries a profile folder can hold: `claude`, `codex`, `anthropic`. */
+export const ENTRY_FOLDERS: readonly string[] = Object.freeze([
+  ...TOOL_IDS.map((id) => TOOLS[id].folder),
+  CONSOLE_FOLDER,
+]);
 
 /** Credential variables per tool, for apps that run the tools themselves and keep the same strip list. */
 export const CREDENTIAL_ENV: Readonly<Record<ToolId, readonly string[]>> = Object.freeze({

@@ -9,10 +9,10 @@ import { isValidName, SYSTEM } from '../paths.ts';
 import { shimsDir, shimTarget } from '../rehash.ts';
 import { describeSource, HAND_SET, isHandSet, resolveProfile, type Resolution } from '../resolve.ts';
 import { checkRunnable, replaceProcess } from '../run.ts';
-import { entryFor, type Setup } from '../setup-model.ts';
+import { entryFor, unknownProfile, type Setup } from '../setup-model.ts';
 import { realRoot } from '../store.ts';
 import { isToolId, toolForBin, TOOLS, type ToolId } from '../tools.ts';
-import { debug, load, note, printWarnings, usage, type Ctx } from './context.ts';
+import { debug, load, note, parse, printWarnings, usage, type Ctx } from './context.ts';
 
 async function skipDirs(ctx: Ctx): Promise<string[]> {
   return [shimsDir(ctx.root), shimsDir(await realRoot(ctx.root))];
@@ -64,10 +64,7 @@ function checkResolution(ctx: Ctx, res: Resolution): void {
     res.warnings.filter((w) => w.code !== 'unknown-profile'),
   );
   if (!res.known) {
-    throw new AgentenvError('unknown-profile', `unknown profile "${res.profile}" (${describeSource(res.source)})`, {
-      exitCode: EXIT.unknownProfile,
-      hint: 'see: agentenv profiles',
-    });
+    throw unknownProfile(res.profile, describeSource(res.source));
   }
   if (res.blocked) {
     throw new AgentenvError('blocked', 'not starting: the label-mismatch setting is "block"', {
@@ -199,17 +196,10 @@ export async function cmdExec(ctx: Ctx, args: string[]): Promise<number> {
 
 /** `agentenv login <tool> [--profile N]`: the tool's own sign-in, inside the profile. */
 export async function cmdLogin(ctx: Ctx, args: string[]): Promise<number> {
-  let profile: string | undefined;
-  const positionals: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i] ?? '';
-    if (a === '--profile' || a === '-p') profile = args[++i];
-    else if (a.startsWith('--profile=')) profile = a.slice('--profile='.length);
-    else if (a.startsWith('-')) throw usage(`unknown option ${a} for "login"`, ctx.command);
-    else positionals.push(a);
-  }
+  const { values, positionals } = parse(ctx, args, { profile: { type: 'string', short: 'p' } }, 1);
+  const { profile } = values;
   const id = positionals[0];
-  if (!id || !isToolId(id) || positionals.length > 1) throw usage('give the tool: claude or codex', ctx.command);
+  if (!id || !isToolId(id)) throw usage('give the tool: claude or codex', ctx.command);
   const t = TOOLS[id];
   const { setup } = await load(ctx);
   const res = await pick(ctx, setup, profile, id);

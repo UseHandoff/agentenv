@@ -54,12 +54,13 @@ export async function caseInsensitiveAt(p: string, cache?: Map<string, boolean>)
 }
 
 export async function indexFolders(keys: Iterable<string>, cache = new Map<string, boolean>()): Promise<FolderKey[]> {
-  const out: FolderKey[] = [];
-  for (const key of keys) {
-    const k = normFolder(key);
-    const real = normFolder(await realpathOrSelf(k));
-    out.push({ key, spellings: [...new Set([k, real])], ci: await caseInsensitiveAt(k, cache) });
-  }
+  const out = await Promise.all(
+    [...keys].map(async (key): Promise<FolderKey> => {
+      const k = normFolder(key);
+      const [real, ci] = await Promise.all([realpathOrSelf(k), caseInsensitiveAt(k, cache)]);
+      return { key, spellings: [...new Set([k, normFolder(real)])], ci };
+    }),
+  );
   return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 

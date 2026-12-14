@@ -17,7 +17,7 @@ import type { Env } from './types.ts';
 import { compareVersions } from './version.ts';
 
 /** The second line of the launcher: which build it runs. */
-export const LAUNCHER_MARK = '# agentenv-command ';
+const LAUNCHER_MARK = '# agentenv-command ';
 
 /** The exit code and line of the launcher when there's no Node.js 22 or newer on PATH. */
 export const NO_NODE_EXIT = 69;
@@ -86,7 +86,7 @@ export function launcherText(root: string, realRootPath: string, version: string
 /** The version the launcher in `<root>/bin` runs; null when there is none, or it isn't agentenv's launcher. */
 export async function installedVersion(o: { root?: string; env?: Env } = {}): Promise<string | null> {
   const text = await readTextOrUndefined(launcherFile(rootFrom(o))).catch(() => undefined);
-  const m = /^# agentenv-command (\d+\.\d+\.\d+)$/m.exec(text ?? '');
+  const m = new RegExp(`^${LAUNCHER_MARK}(\\d+\\.\\d+\\.\\d+)$`, 'm').exec(text ?? '');
   return m?.[1] ?? null;
 }
 

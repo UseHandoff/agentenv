@@ -5,7 +5,7 @@ import { AgentenvError, EXIT, type Warning } from './errors.ts';
 import { indexFolders, keysAt, walkSteps } from './folders.ts';
 import { SYSTEM } from './paths.ts';
 import { readPin } from './pin.ts';
-import { entryFor, type Setup } from './setup-model.ts';
+import { entryFor, isKnown, type Setup } from './setup-model.ts';
 import { readLayout, realRoot, rootFrom, ROOT_FILES } from './store.ts';
 import { TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
@@ -65,11 +65,6 @@ export function isHandSet(setup: Setup, tool: ToolId, env: Env, opts: { roots?: 
     for (const r of opts.roots ?? []) if (value.startsWith(path.join(r, 'profiles') + path.sep)) return false;
   }
   return true;
-}
-
-/** True for `system` and for every name in `profiles/` (aliases and broken entries too). */
-export function isKnown(setup: Setup, name: string): boolean {
-  return name === SYSTEM || Object.hasOwn(setup.profiles, name);
 }
 
 /**

@@ -4,9 +4,9 @@ import { AgentenvError, EXIT, type Warning } from './errors.ts';
 import { statOrUndefined } from './fsutil.ts';
 import { SYSTEM } from './paths.ts';
 import { isHandSet } from './resolve.ts';
-import { entryFor, type Setup, type ToolFolder } from './setup-model.ts';
+import { entryFor, unknownProfile, type Setup, type ToolFolder } from './setup-model.ts';
 import { readLayout, realRoot, rootFrom } from './store.ts';
-import { managedVars, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import { CONSOLE_FOLDER, managedVars, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 
 export interface EnvPlan {
@@ -41,7 +41,7 @@ export function consoleValues(setup: Setup, root: string): string[] {
   const out = new Set<string>();
   for (const [name, e] of Object.entries(setup.profiles)) {
     if (e.console) out.add(e.console.dir);
-    out.add(createdFolder(root, name, 'anthropic'));
+    out.add(createdFolder(root, name, CONSOLE_FOLDER));
   }
   return [...out];
 }
@@ -85,13 +85,6 @@ export interface PlanOptions {
   announceProfile?: boolean;
 }
 
-function unknown(profile: string): AgentenvError {
-  return new AgentenvError('unknown-profile', `unknown profile "${profile}"`, {
-    exitCode: EXIT.unknownProfile,
-    hint: 'see: agentenv profiles',
-  });
-}
-
 /** The error for an entry that can't be used (a dangling or relative link…): the tool doesn't start (exit 66). */
 export function brokenError(profile: string, what: string, why: string): AgentenvError {
   return new AgentenvError('broken-entry', `profile "${profile}"'s ${what} can't be used: ${why}`, {
@@ -126,7 +119,7 @@ export function planEnv(
     }
     set.AGENTENV_PROFILE = SYSTEM;
   } else {
-    if (!Object.hasOwn(setup.profiles, profile)) throw unknown(profile);
+    if (!Object.hasOwn(setup.profiles, profile)) throw unknownProfile(profile);
     const e = entryFor(setup, profile);
     if (!e) throw brokenError(profile, 'name', 'it stands for a profile that is not there');
     const keep = new Set(e.keepEnv);

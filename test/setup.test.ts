@@ -19,7 +19,6 @@ import {
   toolFolder,
   unlinkTool,
 } from '../src/setup.ts';
-import { configOf } from '../src/setup-model.ts';
 
 /**
  * The library's setup API over the folder layout: read your setup, the exact folder a tool gets, link a
@@ -82,9 +81,6 @@ describe('loadSetup', () => {
     expect(await trustedPin(project, { root, setup })).toBe('work');
     const plan = await envFor('work', 'claude', { base: { HOME: home }, root, setup, announceProfile: false });
     expect(plan.env.CLAUDE_CONFIG_DIR).toBe(toolFolder(setup, 'work', 'claude')?.dir);
-    // A Setup built by hand (not read) goes back to an equivalent config.
-    const copy = { ...setup, profiles: { ...setup.profiles } };
-    expect(configOf(copy).profiles.work?.tools.claude?.dir).toBe(toolFolder(setup, 'work', 'claude')?.dir);
   });
 });
 

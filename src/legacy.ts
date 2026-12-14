@@ -3,8 +3,6 @@
  * (store.ts); this file reads an old `config.json` exactly as before, read-only, so an old setup keeps working until
  * its first change moves it to folders (migrate.ts). Nothing here writes a file.
  */
-import path from 'node:path';
-
 import { AgentenvError, EXIT } from './errors.ts';
 import { isShellSafePath, isValidName, SYSTEM } from './paths.ts';
 import { isToolId, type ToolId } from './tools.ts';
@@ -18,7 +16,7 @@ export interface ToolConfig {
   isolateConsoleProfiles?: boolean;
   /** Claude only: that folder, stored once it is first needed so `rename` never moves it. */
   consoleDir?: string;
-  /** Keys this agentenv doesn't know (written by a newer one or by hand): kept as they are on save. */
+  /** Keys this agentenv doesn't know (written by a newer one or by hand): only reported by the migration. */
   extra?: Record<string, unknown>;
 }
 
@@ -29,14 +27,14 @@ export interface ProfileConfig {
   tools: Partial<Record<ToolId, ToolConfig>>;
   /** Credential variables this profile lets through. */
   keepEnv?: string[];
-  /** Keys this agentenv doesn't know: kept as they are on save. */
+  /** Keys this agentenv doesn't know: only reported by the migration. */
   extra?: Record<string, unknown>;
 }
 
 export interface Settings {
   labelMismatch: 'warn' | 'block' | 'off';
   respectHandSetEnv: boolean;
-  /** Keys this agentenv doesn't know: kept as they are on save. */
+  /** Keys this agentenv doesn't know: only reported by the migration. */
   extra?: Record<string, unknown>;
 }
 
@@ -52,7 +50,7 @@ export interface Config {
   /** What kind of work a folder tree holds: folder -> label. */
   labels: Record<string, string>;
   settings: Settings;
-  /** Top-level keys this agentenv doesn't know (written by a newer one, or by another app): kept as they are on save. */
+  /** Top-level keys this agentenv doesn't know (written by a newer one, or by another app): only reported by the migration. */
   extra?: Record<string, unknown>;
 }
 
@@ -72,27 +70,6 @@ export function emptyConfig(): Config {
   };
 }
 
-export function own<T>(obj: Record<string, T>, key: string): T | undefined {
-  return Object.hasOwn(obj, key) ? obj[key] : undefined;
-}
-
-export function profileOf(config: Config, name: string): ProfileConfig | undefined {
-  return own(config.profiles, name);
-}
-
-export function profileNames(config: Config): string[] {
-  return Object.keys(config.profiles).sort();
-}
-
-/** True for `system` and for profiles in the config. */
-export function isKnownProfile(config: Config, name: string): boolean {
-  return name === SYSTEM || profileOf(config, name) !== undefined;
-}
-
-export function configPath(root: string): string {
-  return path.join(root, CONFIG_FILE);
-}
-
 function bad(file: string, what: string): AgentenvError {
   return new AgentenvError('bad-config', `${file}: ${what}`, {
     exitCode: EXIT.usage,
@@ -100,7 +77,7 @@ function bad(file: string, what: string): AgentenvError {
   });
 }
 
-function isObject(v: unknown): v is Record<string, unknown> {
+export function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
@@ -130,8 +107,8 @@ function stringMap(value: unknown, file: string, field: string, check: (k: strin
 
 /**
  * Parses and validates config.json text. Keys this agentenv doesn't know are kept in `extra` (top level, per profile,
- * per tool, settings) and written back as they were; bad values are errors. A file from a newer agentenv (a higher
- * `version`) is refused ('newer-config'), so it is never read wrongly or written over.
+ * per tool, settings), so the migration can say they stay only in the backup; bad values are errors. A file from a
+ * newer agentenv (a higher `version`) is refused ('newer-config'), so it is never read wrongly or written over.
  */
 export function parseConfig(text: string, file = CONFIG_FILE): Config {
   let raw: unknown;
@@ -249,46 +226,4 @@ export function parseConfig(text: string, file = CONFIG_FILE): Config {
   const extra = unknownKeys(raw, TOP_KEYS);
   if (extra) config.extra = extra;
   return config;
-}
-
-/** `known`, then the keys of `extra` that `known` doesn't have (a known key always wins). */
-function withExtra(
-  known: Record<string, unknown>,
-  extra: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-  if (!extra) return known;
-  const out = { ...known };
-  for (const [k, v] of Object.entries(extra)) if (!Object.hasOwn(out, k)) out[k] = v;
-  return out;
-}
-
-export function serializeConfig(config: Config): string {
-  const sorted = (m: Record<string, string>) =>
-    Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1)));
-  const out: Record<string, unknown> = { version: CONFIG_VERSION };
-  if (config.global !== undefined) out.global = config.global;
-  out.profiles = Object.fromEntries(
-    profileNames(config).map((n) => {
-      const p = config.profiles[n] as ProfileConfig;
-      const ordered: Record<string, unknown> = {};
-      if (p.label !== undefined) ordered.label = p.label;
-      if (p.adopted !== undefined) ordered.adopted = p.adopted;
-      ordered.tools = Object.fromEntries(
-        Object.entries(p.tools)
-          .sort(([a], [b]) => (a < b ? -1 : 1))
-          .map(([id, tc]) => {
-            const { extra, ...known } = tc;
-            return [id, withExtra(known, extra)];
-          }),
-      );
-      if (p.keepEnv !== undefined) ordered.keepEnv = p.keepEnv;
-      return [n, withExtra(ordered, p.extra)];
-    }),
-  );
-  out.trusted = sorted(config.trusted);
-  out.rules = sorted(config.rules);
-  out.labels = sorted(config.labels);
-  const { extra: settingsExtra, ...settings } = config.settings;
-  out.settings = withExtra(settings, settingsExtra);
-  return JSON.stringify(withExtra(out, config.extra), null, 2) + '\n';
 }

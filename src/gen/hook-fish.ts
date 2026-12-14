@@ -15,8 +15,8 @@ function fishFolderTest(fk: FolderKey): string {
 }
 
 /**
- * The optional hook for fish (experimental: not yet run in CI). Same behaviour as the zsh and bash
- * hooks, in fish syntax. Folders are compared with `test` (never with patterns).
+ * The optional hook for fish (experimental). What the zsh and bash hooks do, in fish syntax, except moving the shims
+ * back to the front of PATH at each prompt and running `agentenv-sh-` plugins. Folders are compared with `test` (never with patterns).
  */
 export function generateFishHook(m: ShellModel): string {
   const file = path.join(m.shellDir, 'agentenv.fish');

@@ -13,9 +13,16 @@ import { sameFolderKeys } from './folders.ts';
 import { lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.ts';
 import { assertProfileName, isInside } from './paths.ts';
 import { readPin } from './pin.ts';
-import { entryFor, keptCredentials, type ProfileEntry, type Setup, type ToolFolder } from './setup-model.ts';
-import { CONSOLE_FOLDER, entryPath, layoutOf, profilePath, readLayout, rootFrom, writeProfileFile } from './store.ts';
-import { TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import {
+  entryFor,
+  keptCredentials,
+  unknownProfile,
+  type ProfileEntry,
+  type Setup,
+  type ToolFolder,
+} from './setup-model.ts';
+import { entryPath, layoutOf, profilePath, readLayout, rootFrom, writeProfileFile } from './store.ts';
+import { ENTRY_FOLDERS, TOOL_IDS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 
 export type { EntryKind, MigrationReport, ProfileEntry, Setup, ToolFolder } from './setup-model.ts';
@@ -29,12 +36,8 @@ interface RootOptions {
   env?: Env;
 }
 
-function unknownProfile(name: string): AgentenvError {
-  return new AgentenvError('unknown-profile', `unknown profile "${name}"`, {
-    exitCode: EXIT.unknownProfile,
-    hint: 'see: agentenv profiles',
-  });
-}
+/** For the calls that change something. `rehash: false`: the caller regenerates the shims itself. */
+type ChangeCall = RootOptions & { rehash?: boolean };
 
 /**
  * Reads your setup: the folders in `<root>/profiles/` and the files next to them. A missing root reads as empty
@@ -81,7 +84,7 @@ export function keepsCredentials(s: Setup, profile: string, tool: ToolId): boole
 export async function unlinkTool(
   name: string,
   tool: ToolId,
-  o: RootOptions & { expect: string },
+  o: ChangeCall & { expect: string },
 ): Promise<{ removed: boolean; why?: 'unknown' | 'real-folder' | 'not-expected'; setup: Setup }> {
   const done = await change(o, async (s) => {
     const e = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
@@ -155,9 +158,6 @@ async function dropName(root: string, name: string): Promise<void> {
   else if (st?.isDirectory()) await writeProfileFile(root, name, 'held', '');
 }
 
-/** The entries a profile folder holds: `claude`, `codex`, `anthropic`. */
-const ENTRY_NAMES = [...TOOL_IDS.map((id) => TOOLS[id].folder), CONSOLE_FOLDER];
-
 /**
  * Removes a profile: its links, `label` and `keep-env`, the other names that stand for it, its approvals, its rules,
  * and the global profile if it names it. Its real folders stay on disk, with any sign-in in them: the profile folder
@@ -165,7 +165,7 @@ const ENTRY_NAMES = [...TOOL_IDS.map((id) => TOOLS[id].folder), CONSOLE_FOLDER];
  */
 export async function removeProfile(
   name: string,
-  o: RootOptions = {},
+  o: ChangeCall = {},
 ): Promise<{
   setup: Setup;
   kept: string[];
@@ -194,7 +194,7 @@ export async function removeProfile(
       const st = await lstatOrUndefined(pdir);
       if (st?.isSymbolicLink()) await fs.unlink(pdir);
       else if (st?.isDirectory()) {
-        for (const entry of ENTRY_NAMES) {
+        for (const entry of ENTRY_FOLDERS) {
           const at = path.join(pdir, entry);
           const e = await lstatOrUndefined(at);
           if (e?.isSymbolicLink()) {
@@ -233,7 +233,7 @@ export async function removeProfile(
 export async function renameProfile(
   from: string,
   to: string,
-  o: RootOptions & { alias?: boolean } = {},
+  o: ChangeCall & { alias?: boolean } = {},
 ): Promise<{ setup: Setup; rewritten: string[]; left: string[] }> {
   assertProfileName(to);
   const done = await change(o, async (s) => {
@@ -256,7 +256,7 @@ export async function renameProfile(
     } else {
       await fs.mkdir(pto, { mode: 0o700 });
       let hasReal = false;
-      for (const entry of ENTRY_NAMES) {
+      for (const entry of ENTRY_FOLDERS) {
         const at = path.join(pfrom, entry);
         const st = await lstatOrUndefined(at);
         if (st?.isSymbolicLink()) {

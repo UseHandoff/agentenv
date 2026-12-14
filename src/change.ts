@@ -15,6 +15,11 @@ import type { Env } from './types.ts';
 export interface ChangeOptions {
   root?: string;
   env?: Env;
+  /**
+   * false: the caller regenerates the shims itself, once (the command line, which prints what changed). A second
+   * regeneration would hide that a shim's binary changed.
+   */
+  rehash?: boolean;
 }
 
 export interface Changed<T> {
@@ -25,16 +30,20 @@ export interface Changed<T> {
   rehashed?: RehashResult;
 }
 
+/** The folder this process runs in (a project's own binaries there are never baked into a shim), if it still exists. */
+function currentFolder(): string | undefined {
+  try {
+    return process.cwd();
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Runs `fn` on the current setup under the lock. `fn` may change `setup.global`, `trusted`, `rules`, `labels` and
- * `settings` in memory (written back after) and make its own changes in `profiles/`. `rehash: false`: the caller
- * regenerates the shims itself (the command line, to print what changed).
+ * `settings` in memory (written back after) and make its own changes in `profiles/`.
  */
-export async function change<T>(
-  o: ChangeOptions,
-  fn: (setup: Setup) => Promise<T>,
-  opts: { rehash?: boolean } = {},
-): Promise<Changed<T>> {
+export async function change<T>(o: ChangeOptions, fn: (setup: Setup) => Promise<T>): Promise<Changed<T>> {
   const root = rootFrom(o);
   const env = o.env ?? process.env;
   await ensureRoot(root);
@@ -52,8 +61,8 @@ export async function change<T>(
     await ensureStub(root);
     await writeRootFiles(root, before, rootFilesOf(s));
     const setup = await readLayout(root);
-    if (opts.rehash !== false && (await statOrUndefined(shimsDir(root)))?.isDirectory()) {
-      const rehashed = await rehash({ root, env, setup });
+    if (o.rehash !== false && (await statOrUndefined(shimsDir(root)))?.isDirectory()) {
+      const rehashed = await rehash({ root, env, setup, cwd: currentFolder() });
       return { value, setup, rehashed };
     }
     return { value, setup };

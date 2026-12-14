@@ -18,10 +18,10 @@ import { ensureDir, lstatOrUndefined, readTextOrUndefined, writeFileAtomic } fro
 import { CONFIG_FILE, parseConfig, type Config } from './legacy.ts';
 import { withLock } from './lock.ts';
 import { checkAdoptedPath, isInside } from './paths.ts';
-import { setupFromConfig, type MigrationReport, type Setup } from './setup-model.ts';
+import { consoleDirOf, setupFromConfig, type MigrationReport, type Setup } from './setup-model.ts';
 import {
-  CONSOLE_FOLDER,
   ensureRoot,
+  PROFILE_FILES,
   readConfigFile,
   readLayout,
   realRoot,
@@ -29,7 +29,7 @@ import {
   rootFrom,
   STUB_TEXT,
 } from './store.ts';
-import { CREDENTIAL_ENV, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import { CONSOLE_FOLDER, CREDENTIAL_ENV, ENTRY_FOLDERS, TOOL_IDS, TOOLS } from './tools.ts';
 import type { Env } from './types.ts';
 
 export const JOURNAL = 'migrate.journal';
@@ -54,13 +54,6 @@ interface Plan {
 function rel(root: string, p: string): string {
   const r = path.relative(root, p);
   return r === '' ? '.' : r;
-}
-
-/** The Console folder a config.json profile used (stored, else next to its created Claude folder, else derived). */
-function consoleDirOf(dir: string, stored: string | undefined, rr: string, name: string): string {
-  if (stored) return stored;
-  if (isInside(dir, path.join(rr, 'profiles'))) return path.join(path.dirname(dir), CONSOLE_FOLDER);
-  return path.join(rr, 'profiles', name, CONSOLE_FOLDER);
 }
 
 async function planMigration(root: string, rr: string, config: Config): Promise<Plan> {
@@ -142,7 +135,7 @@ async function planMigration(root: string, rr: string, config: Config): Promise<
       if (why) return stop(why);
       if (tc.auth === 'api-key') for (const v of CREDENTIAL_ENV[id]) keep.add(v);
       if (id === 'claude' && tc.isolateConsoleProfiles === true) {
-        const cdir = consoleDirOf(tc.dir, tc.consoleDir, rr, name);
+        const cdir = consoleDirOf(tc, rr, name);
         const cwhy = await linkOrReal(
           name,
           CONSOLE_FOLDER,
@@ -155,15 +148,14 @@ async function planMigration(root: string, rr: string, config: Config): Promise<
     }
     const entries = baseSt ? await fs.readdir(base) : [];
     for (const e of entries) {
-      const known = [...TOOL_IDS.map((t: ToolId) => TOOLS[t].folder), CONSOLE_FOLDER];
-      if (known.includes(e) && !planned.get(name)?.has(e)) {
+      if (ENTRY_FOLDERS.includes(e) && !planned.get(name)?.has(e)) {
         return stop(
           e === CONSOLE_FOLDER
             ? `profiles/${name}/${e} is there but profile "${name}" doesn't keep its own Console folder (isolateConsoleProfiles is off)`
             : `profiles/${name}/${e} is there but profile "${name}" has no ${e} folder in config.json`,
         );
       }
-      if (['label', 'keep-env', 'held'].includes(e)) return stop(`profiles/${name}/${e} is already there`);
+      if ((PROFILE_FILES as readonly string[]).includes(e)) return stop(`profiles/${name}/${e} is already there`);
     }
     if (p.label !== undefined)
       steps.push({

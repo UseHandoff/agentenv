@@ -17,10 +17,10 @@ import path from 'node:path';
 
 import { AgentenvError, EXIT } from './errors.ts';
 import { ensureDir, lstatOrUndefined, readTextOrUndefined, statOrUndefined, writeFileAtomic } from './fsutil.ts';
-import { CONFIG_FILE, CONFIG_VERSION, parseConfig } from './legacy.ts';
+import { CONFIG_FILE, CONFIG_VERSION, isObject, parseConfig } from './legacy.ts';
 import { checkAdoptedPath, defaultRoot, isShellSafePath, isValidName, SYSTEM } from './paths.ts';
 import { setupFromConfig, type ProfileEntry, type Setup, type ToolFolder } from './setup-model.ts';
-import { TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import { CONSOLE_FOLDER, ENTRY_FOLDERS, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 
 /** The `config.json` format a folder-layout root keeps as a stub (an older agentenv reads only version 1). */
@@ -36,9 +36,6 @@ export const STUB_TEXT =
     null,
     2,
   ) + '\n';
-
-/** The Console folder's name in a profile (ANTHROPIC_CONFIG_DIR). */
-export const CONSOLE_FOLDER = 'anthropic';
 
 /** Files a profile folder may hold besides its tool folders. */
 export const PROFILE_FILES = ['label', 'keep-env', 'held'] as const;
@@ -97,8 +94,6 @@ export interface HeldFolder {
 export interface Layout {
   held: Record<string, HeldFolder>;
   stray: Array<{ name: string; why: string }>;
-  /** `config.json` as read (the stub, or an old setup), or null. */
-  configText: string | null;
 }
 
 const LAYOUTS = new WeakMap<Setup, Layout>();
@@ -113,10 +108,6 @@ export function badSetup(file: string, what: string): AgentenvError {
     exitCode: EXIT.usage,
     hint: 'fix it by hand (see: agentenv doctor)',
   });
-}
-
-function isObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 /** The lines of a plain file that count: not empty, not a `#` comment. Each with its line number. */
@@ -230,7 +221,7 @@ export function emptySetup(root: string, realRootPath: string): Setup {
 }
 
 /** `config.json` as found: none, the folder layout's stub, or an old setup's text. A broken or newer one is refused. */
-export async function readConfigFile(root: string): Promise<{ kind: 'none' } | { kind: 'stub' | 'v1'; text: string }> {
+export async function readConfigFile(root: string): Promise<{ kind: 'none' | 'stub' } | { kind: 'v1'; text: string }> {
   const file = path.join(root, CONFIG_FILE);
   const text = await readTextOrUndefined(file);
   if (text === undefined) return { kind: 'none' };
@@ -242,7 +233,7 @@ export async function readConfigFile(root: string): Promise<{ kind: 'none' } | {
   }
   if (!isObject(raw)) throw badSetup(file, 'must be a JSON object');
   if (raw.version === CONFIG_VERSION) return { kind: 'v1', text };
-  if (raw.version === STUB_VERSION && raw.layout === 'folders') return { kind: 'stub', text };
+  if (raw.version === STUB_VERSION && raw.layout === 'folders') return { kind: 'stub' };
   if (typeof raw.version === 'number' && Number.isInteger(raw.version) && raw.version > STUB_VERSION)
     throw new AgentenvError(
       'newer-config',
@@ -262,11 +253,11 @@ export async function readLayout(root: string): Promise<Setup> {
   const cfg = await readConfigFile(root);
   if (cfg.kind === 'v1') {
     const s = setupFromConfig(parseConfig(cfg.text, path.join(root, CONFIG_FILE)), root, rr);
-    LAYOUTS.set(s, { held: {}, stray: [], configText: cfg.text });
+    LAYOUTS.set(s, { held: {}, stray: [] });
     return s;
   }
   const s = emptySetup(root, rr);
-  const layout: Layout = { held: {}, stray: [], configText: cfg.kind === 'stub' ? cfg.text : null };
+  const layout: Layout = { held: {}, stray: [] };
   LAYOUTS.set(s, layout);
   if (!(await statOrUndefined(root))?.isDirectory()) return s;
 
@@ -318,7 +309,7 @@ export async function readLayout(root: string): Promise<Setup> {
     if (heldText !== undefined) {
       const heldFor = await readNameFile(path.join(p, 'held'), 'profile name');
       const dirs: string[] = [];
-      for (const id of [...TOOL_IDS.map((t) => TOOLS[t].folder), CONSOLE_FOLDER]) {
+      for (const id of ENTRY_FOLDERS) {
         const e = await lstatOrUndefined(path.join(p, id));
         if (e?.isDirectory()) dirs.push(path.join(rr, 'profiles', name, id));
       }
@@ -405,7 +396,7 @@ export async function writeRootFiles(
 export async function writeProfileFile(
   root: string,
   name: string,
-  file: 'label' | 'keep-env' | 'held',
+  file: (typeof PROFILE_FILES)[number],
   value: string | readonly string[] | undefined,
 ): Promise<void> {
   const f = path.join(profilePath(root, name), file);

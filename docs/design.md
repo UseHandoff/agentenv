@@ -1,6 +1,6 @@
 # agentenv design
 
-**Status:** draft 3, 2026-11-25. agentenv 0.2 keeps its profiles as folders, like rbenv keeps its versions. Where this
+**Status:** draft 3, 2026-11-25, updated 2026-12-14. agentenv 0.2 keeps its profiles as folders, like rbenv keeps its versions. Where this
 document and the code differ, the code and README win.
 **Tested against:** Claude Code 2.1.325, codex-cli 0.169.0, Node 24, macOS (Apple Silicon).
 Every claim marked _(spike)_ is still untested and must be checked before we rely on it.
@@ -398,7 +398,8 @@ Claude names its Keychain item from the literal `CLAUDE_CONFIG_DIR` text. So:
 - **Changing** (each under the lock, migrating an old root first, regenerating shims when the root has them):
   `createProfile`, `linkProfile`, `unlinkTool(name, tool, { expect })` (deletes one link, and the profile folder if
   nothing is left, only while it's a link with that text; never a real folder), `removeProfile`, `renameProfile`,
-  `pinFolder`, `unpinFolder`, `migrate({ dryRun })`.
+  `pinFolder`, `unpinFolder`, `migrate({ dryRun })`. `rehash: false` leaves regenerating to the caller. A binary inside
+  the folder the process runs in is never baked into a shim.
 - **Installing:** `installCommand({ root, from })` (copies a build folder holding `package.json` and `dist/`; never
   over a newer one or a `bin/agentenv` that isn't its launcher; keeps one previous build), `installedVersion`,
   `rehash({ root, env })` (the shims and hook files, never over a newer version's), `initShell({ home, shell, root,
@@ -417,13 +418,14 @@ env })`, `removeShellInit`, `findShellInit`.
 
 ## 11. Packaging
 
-- **npm:** published as `agentenv` (not yet). ESM only, `bin: { "agentenv": "dist/cli.js" }`, zero runtime
+- **npm:** published as `agentenv` (not yet; `RELEASING.md` has the steps). ESM only, `bin: { "agentenv": "dist/cli.js" }`, zero runtime
   dependencies (Node built-ins only), `engines.node >= 22`.
 - **The command in the root:** `installCommand` copies a build to `libexec/agentenv-<version>/` and writes
   `bin/agentenv`, a `sh` launcher that runs it with the first `node` 22 or newer on PATH outside agentenv's folders;
   without one it says "agentenv: its commands need Node.js 22 or newer. Your folders still pick accounts without them."
   and exits 69. The shims and hook need no Node. No admin rights.
-- **Later:** a Homebrew formula; Windows (no shims or links there yet).
+- **Homebrew:** a formula for our own tap, made from the npm tarball at each release (`packaging/homebrew/`).
+- **Later:** Windows (no shims or links there yet).
 
 ---
 

@@ -9,8 +9,10 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/agentenv-smoke.XXXXXX") && T=$(cd "$T" && pwd -P)
 trap 'rm -rf "$T"' EXIT
 case "$T/home" in "$HOME" | "$HOME"/) echo "refusing: temp HOME equals the real HOME" >&2; exit 1 ;; esac
 mkdir -p "$T/home/Code/acme" "$T/bin" "$T/stub-bin" "$T/tmp"
+# The real tools: not the shims of an agentenv you already use, which the test would see as "not installed".
+real_path=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/\.agentenv/shims/*$' | paste -sd: -)
 for tool in claude codex; do
-  p=$(command -v "$tool") && ln -s "$p" "$T/bin/$tool" || echo "note: $tool is not installed; skipping it"
+  p=$(PATH=$real_path command -v "$tool") && ln -s "$p" "$T/bin/$tool" || echo "note: $tool is not installed; skipping it"
 done
 printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$node" "$repo/dist/cli.js" > "$T/bin/agentenv"
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/security.log"\necho "security: The specified item could not be found in the keychain." >&2\nexit 44\n' "$T" > "$T/stub-bin/security"

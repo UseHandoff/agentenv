@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { emptyConfig, parseConfig, serializeConfig, type Config } from '../src/legacy.ts';
+import { emptyConfig, parseConfig, type Config } from '../src/legacy.ts';
 import { setupFromConfig, type Setup } from '../src/setup-model.ts';
 import { compareVersions } from '../src/version.ts';
 import { planEnv } from '../src/env.ts';
@@ -133,13 +133,13 @@ describe('keychainNames', () => {
 });
 
 describe('an old config.json (read-only)', () => {
-  it('round-trips', () => {
+  it('reads every field', () => {
     const c = config();
     c.global = 'work';
     c.trusted['/p/acme'] = 'work';
     c.rules['/p/client'] = 'keys';
     c.labels['/p'] = 'work';
-    expect(parseConfig(serializeConfig(c))).toEqual(c);
+    expect(parseConfig(JSON.stringify(c))).toEqual(c);
   });
   it('rejects bad input with the file name', () => {
     expect(() => parseConfig('{', 'x.json')).toThrow(/x\.json: not valid JSON/);

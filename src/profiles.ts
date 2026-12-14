@@ -4,7 +4,7 @@ import path from 'node:path';
 import { change } from './change.ts';
 import { AgentenvError, EXIT, type Warning } from './errors.ts';
 import { ensureDir, lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.ts';
-import type { ToolConfig } from './legacy.ts';
+import { isObject, type ToolConfig } from './legacy.ts';
 import { assertLabel, assertProfileName, checkAdoptedPath, homeFrom, isInside } from './paths.ts';
 import type { Setup } from './setup-model.ts';
 import { entryPath, layoutOf, profilePath, profilesDir, writeProfileFile } from './store.ts';
@@ -58,56 +58,61 @@ async function claimName(s: Setup, root: string, name: string): Promise<boolean>
  */
 export async function createProfile(
   name: string,
-  opts: { root?: string; env?: Env; label?: string; tools?: readonly ToolId[]; auth?: ToolConfig['auth'] } = {},
+  opts: {
+    root?: string;
+    env?: Env;
+    label?: string;
+    tools?: readonly ToolId[];
+    auth?: ToolConfig['auth'];
+    /** false: the caller regenerates the shims itself (default true, when the root has shims). */
+    rehash?: boolean;
+  } = {},
 ): Promise<ProfileChange> {
   assertProfileName(name);
   if (opts.label !== undefined) assertLabel(opts.label);
   const warnings: Warning[] = [];
   const created: string[] = [];
   const tools = opts.tools && opts.tools.length > 0 ? opts.tools : TOOL_IDS;
-  const done = await change(
-    { ...(opts.root && { root: opts.root }), ...(opts.env && { env: opts.env }) },
-    async (s) => {
-      const root = s.root;
-      const reuse = await claimName(s, root, name);
-      const pdir = profilePath(root, name);
-      await ensureDir(profilesDir(root), 0o700);
-      await ensureDir(pdir, 0o700);
-      if (reuse) await fs.rm(path.join(pdir, 'held'), { force: true });
-      for (const id of tools) {
-        const t = TOOLS[id];
-        const at = entryPath(root, name, id);
-        const spelled = path.join(s.realRoot, 'profiles', name, t.folder);
-        const st = await lstatOrUndefined(at);
-        if (st?.isSymbolicLink()) continue; // a folder kept elsewhere: never written to
-        if (st && !st.isDirectory()) throw new AgentenvError('not-a-folder', `${at} exists and is not a folder`);
-        if (st) {
-          if (reuse)
-            warnings.push({
-              code: 'reused-folder',
-              message: `${spelled} already exists and belonged to no profile (left by a removed one). "${name}" uses it now, with any ${t.name} login still in it; to start fresh, run "agentenv remove ${name}", delete the folder, and add it again`,
-            });
-          continue;
-        }
-        await ensureDir(at, 0o700);
-        created.push(spelled);
-        for (const [file, text] of Object.entries(seedFiles(t, name))) {
-          await writeFileAtomic(path.join(at, file), text, 0o600);
-        }
+  const done = await change({ root: opts.root, env: opts.env, rehash: opts.rehash }, async (s) => {
+    const root = s.root;
+    const reuse = await claimName(s, root, name);
+    const pdir = profilePath(root, name);
+    await ensureDir(profilesDir(root), 0o700);
+    await ensureDir(pdir, 0o700);
+    if (reuse) await fs.rm(path.join(pdir, 'held'), { force: true });
+    for (const id of tools) {
+      const t = TOOLS[id];
+      const at = entryPath(root, name, id);
+      const spelled = path.join(s.realRoot, 'profiles', name, t.folder);
+      const st = await lstatOrUndefined(at);
+      if (st?.isSymbolicLink()) continue; // a folder kept elsewhere: never written to
+      if (st && !st.isDirectory()) throw new AgentenvError('not-a-folder', `${at} exists and is not a folder`);
+      if (st) {
+        if (reuse)
+          warnings.push({
+            code: 'reused-folder',
+            message: `${spelled} already exists and belonged to no profile (left by a removed one). "${name}" uses it now, with any ${t.name} login still in it; to start fresh, run "agentenv remove ${name}", delete the folder, and add it again`,
+          });
+        continue;
       }
-      if (opts.auth !== undefined) {
-        const e = s.profiles[name];
-        const keep = new Set(e?.keepEnv ?? []);
-        for (const id of tools)
-          for (const v of CREDENTIAL_ENV[id]) {
-            if (opts.auth === 'api-key') keep.add(v);
-            else keep.delete(v);
-          }
-        await writeProfileFile(root, name, 'keep-env', [...keep]);
+      await ensureDir(at, 0o700);
+      created.push(spelled);
+      for (const [file, text] of Object.entries(seedFiles(t, name))) {
+        await writeFileAtomic(path.join(at, file), text, 0o600);
       }
-      if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
-    },
-  );
+    }
+    if (opts.auth !== undefined) {
+      const e = s.profiles[name];
+      const keep = new Set(e?.keepEnv ?? []);
+      for (const id of tools)
+        for (const v of CREDENTIAL_ENV[id]) {
+          if (opts.auth === 'api-key') keep.add(v);
+          else keep.delete(v);
+        }
+      await writeProfileFile(root, name, 'keep-env', [...keep]);
+    }
+    if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
+  });
   return { setup: done.setup, created, warnings };
 }
 
@@ -126,7 +131,7 @@ export function systemFolders(env: Env): Record<ToolId, string> {
 export async function linkProfile(
   name: string,
   dirs: Partial<Record<ToolId, string>>,
-  opts: { root?: string; env?: Env; label?: string } = {},
+  opts: { root?: string; env?: Env; label?: string; rehash?: boolean } = {},
 ): Promise<{ setup: Setup; warnings: Warning[] }> {
   assertProfileName(name);
   if (opts.label !== undefined) assertLabel(opts.label);
@@ -139,7 +144,7 @@ export async function linkProfile(
   const env = opts.env ?? process.env;
   const warnings: Warning[] = [];
   const sys = systemFolders(env);
-  const done = await change({ ...(opts.root && { root: opts.root }), env }, async (s) => {
+  const done = await change({ root: opts.root, env, rehash: opts.rehash }, async (s) => {
     const root = s.root;
     const reuse = await claimName(s, root, name);
     const current = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
@@ -226,14 +231,7 @@ export async function linkProfile(
         message: `${pdir} was left by a removed profile; any folders still in it belong to "${name}" again`,
       });
     }
-    for (const [id, dir] of plan) {
-      const at = entryPath(root, name, id);
-      if (await lstatOrUndefined(at))
-        throw new AgentenvError('tool-exists', `profile "${name}" already has a ${TOOLS[id].bin} folder: ${at}`, {
-          exitCode: EXIT.usage,
-        });
-      await fs.symlink(dir, at);
-    }
+    for (const [id, dir] of plan) await fs.symlink(dir, entryPath(root, name, id));
     if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
   });
   return { setup: done.setup, warnings };
@@ -254,8 +252,8 @@ export function cleanClaudeSettings(text: string): { text: string; removed: stri
   } catch {
     return undefined;
   }
-  if (typeof json !== 'object' || json === null || Array.isArray(json)) return undefined;
-  const obj = json as Record<string, unknown>;
+  if (!isObject(json)) return undefined;
+  const obj = json;
   const t = TOOLS.claude;
   const removed: string[] = [];
   for (const k of t.settingsCredentialKeys ?? []) {
@@ -265,17 +263,16 @@ export function cleanClaudeSettings(text: string): { text: string; removed: stri
     }
   }
   const envBlock = obj.env;
-  if (typeof envBlock === 'object' && envBlock !== null && !Array.isArray(envBlock)) {
+  if (isObject(envBlock)) {
     const drop = new Set([
       ...t.credentialEnv,
       ...t.alwaysUnset,
       ...t.flaggedEnv,
       ...TOOL_IDS.flatMap((id) => managedVars(TOOLS[id])),
     ]);
-    const e = envBlock as Record<string, unknown>;
-    for (const k of Object.keys(e)) {
+    for (const k of Object.keys(envBlock)) {
       if (drop.has(k)) {
-        delete e[k];
+        delete envBlock[k];
         removed.push(`env.${k}`);
       }
     }
@@ -331,13 +328,13 @@ export function settingsCredentialFindings(text: string): string[] {
   } catch {
     return [];
   }
-  if (typeof json !== 'object' || json === null) return [];
+  if (!isObject(json)) return [];
   const out: string[] = [];
-  const obj = json as Record<string, unknown>;
+  const obj = json;
   const helpers = (TOOLS.claude.settingsCredentialKeys ?? []).filter((k) => obj[k] !== undefined);
   if (helpers.length) out.push(`sets ${helpers.join(', ')}, which can bring an API key or another login back`);
   const envBlock = obj.env;
-  if (typeof envBlock === 'object' && envBlock !== null) {
+  if (isObject(envBlock)) {
     const names = Object.keys(envBlock).filter((k) =>
       [...TOOLS.claude.credentialEnv, ...TOOLS.claude.alwaysUnset, ...TOOLS.claude.flaggedEnv].includes(k),
     );

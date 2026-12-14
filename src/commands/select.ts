@@ -7,12 +7,12 @@ import { lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic 
 import { pinFolder } from '../local.ts';
 import { ancestors, assertLabel, assertShellSafePath, SYSTEM } from '../paths.ts';
 import { parsePin, PIN_FILE, readPin } from '../pin.ts';
-import { describeSource, isHandSet, resolveProfile, startDir, type Resolution } from '../resolve.ts';
+import { describeSource, isHandSet, resolveProfile, speaksFor, startDir, type Resolution } from '../resolve.ts';
+import { assertKnown, type Setup } from '../setup-model.ts';
 import { realRoot } from '../store.ts';
 import { sanitize } from '../text.ts';
 import { TOOL_IDS, TOOLS } from '../tools.ts';
 import { commit, debug, load, parse, printWarnings, regenerate, shq, staleNote, usage, type Ctx } from './context.ts';
-import { assertKnown } from './profiles.ts';
 
 /** The spellings of a folder to record: the real path, plus $PWD's when it differs. */
 async function spellings(ctx: Ctx, dir: string): Promise<string[]> {
@@ -117,7 +117,12 @@ export async function cmdLocal(ctx: Ctx, args: string[]): Promise<number> {
     ctx.out(`Folder rule: ${ctx.cwd} and below use "${name}" (no file written).`);
     return 0;
   }
-  const pinned = await pinFolder(ctx.physicalCwd, name, { root: ctx.root, env: ctx.env, spellings: here });
+  const pinned = await pinFolder(ctx.physicalCwd, name, {
+    root: ctx.root,
+    env: ctx.env,
+    rehash: false,
+    spellings: here,
+  });
   await regenerate(ctx);
   ctx.out(`Wrote ${pinned.file} ("${name}") and approved it.`);
   await gitHint(ctx, ctx.physicalCwd, name);
@@ -236,19 +241,18 @@ function hookNote(ctx: Ctx, cmd: string, fish: boolean): void {
 }
 
 /** The decision here, with its debug lines. */
-async function here(ctx: Ctx): Promise<{ res: Resolution; exists: boolean }> {
+async function here(ctx: Ctx): Promise<{ res: Resolution; setup: Setup }> {
   const { setup, exists } = await load(ctx);
   const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup });
   debug(ctx, `${describeSource(res.source)}: "${res.profile}"`);
   printWarnings(ctx, res.warnings);
   await staleNote(ctx, setup, exists);
-  return { res, exists };
+  return { res, setup };
 }
 
 export async function cmdCurrent(ctx: Ctx, args: string[]): Promise<number> {
   parse(ctx, args, {});
-  const { setup } = await load(ctx);
-  const { res } = await here(ctx);
+  const { res, setup } = await here(ctx);
   ctx.out(`${res.profile} (${describeSource(res.source)})`);
   const roots = [ctx.root, await realRoot(ctx.root)];
   if (res.source.kind !== 'env' || res.profile === SYSTEM) {
@@ -258,6 +262,8 @@ export async function cmdCurrent(ctx: Ctx, args: string[]): Promise<number> {
         ctx.out(`${TOOLS[id].bin}: uses the hand-set ${v}=${ctx.env[v] ?? ''} instead`);
         continue;
       }
+      // A profile that has a folder for the tool decides it: the same answer as `res`.
+      if (speaksFor(setup, res.profile, id)) continue;
       const forTool = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup, tool: id });
       if (forTool.profile !== res.profile)
         ctx.err(
