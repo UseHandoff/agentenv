@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { installCommand, installedVersion, launcherFile, NO_NODE_EXIT, NO_NODE_LINE } from '../src/install.ts';
+import { runCapture as run } from '../src/status.ts';
 import { VERSION } from '../src/version.ts';
 import { POSIX, REPO } from './helpers/sandbox.ts';
 
@@ -34,22 +34,10 @@ async function fakeNode(dir: string, major: number): Promise<string> {
   const file = path.join(dir, 'node');
   await fs.writeFile(
     file,
-    `#!/bin/sh\nif [ "$1" = -e ]; then [ ${major} -ge 22 ] && exit 0; exit 3; fi\nexec '${process.execPath}' "$@"\n`,
+    `#!/bin/sh\nif [ "$1" = -v ]; then echo v${major}.0.0; exit 0; fi\nexec '${process.execPath}' "$@"\n`,
     { mode: 0o755 },
   );
   return dir;
-}
-
-function run(file: string, args: string[], env: Record<string, string>) {
-  return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawn(file, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
-    child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout, stderr }));
-  });
 }
 
 beforeEach(async () => {

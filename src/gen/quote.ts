@@ -40,9 +40,17 @@ export function casePattern(s: string, ci: boolean): string {
   return out;
 }
 
+/** Every generated file has the same folders in it, so each one's patterns are worked out once. */
+const PATTERNS = new WeakMap<FolderKey, readonly string[]>();
+
 /** `case` patterns (one per spelling) that match the folder `fk` as a walked $PWD value. */
-export function folderPatterns(fk: FolderKey): string[] {
-  return [...new Set(fk.spellings.map((s) => casePattern(walkKey(s), fk.ci)))];
+export function folderPatterns(fk: FolderKey): readonly string[] {
+  let patterns = PATTERNS.get(fk);
+  if (!patterns) {
+    patterns = [...new Set(fk.spellings.map((s) => casePattern(walkKey(s), fk.ci)))];
+    PATTERNS.set(fk, patterns);
+  }
+  return patterns;
 }
 
 /** `cmd A B C …` wrapped at about 100 columns with backslash continuations. */

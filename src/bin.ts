@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { keysAt, type FolderKey } from './folders.ts';
-import { realpathOrSelf } from './fsutil.ts';
+import { readHead, realpathOrSelf } from './fsutil.ts';
 import { SHIM_MARKER } from './gen/shim.ts';
 import { ancestors, isInside } from './paths.ts';
 import type { Env } from './types.ts';
@@ -35,14 +35,7 @@ export async function isExecutableFile(file: string): Promise<boolean> {
 /** True when `file` is an agentenv shim (it carries the marker near the top), wherever it lives. */
 export async function isShim(file: string): Promise<boolean> {
   try {
-    const fh = await fs.open(file, 'r');
-    try {
-      const buf = Buffer.alloc(512);
-      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-      return buf.subarray(0, bytesRead).toString('latin1').includes(SHIM_MARKER);
-    } finally {
-      await fh.close();
-    }
+    return (await readHead(file, 512)).toString('latin1').includes(SHIM_MARKER);
   } catch {
     return false;
   }

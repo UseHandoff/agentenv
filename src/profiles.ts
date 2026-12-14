@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { change } from './change.ts';
+import { change, type ChangeOptions } from './change.ts';
 import { AgentenvError, EXIT, type Warning } from './errors.ts';
 import { ensureDir, lstatOrUndefined, readTextOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.ts';
 import { isObject, type ToolConfig } from './legacy.ts';
 import { assertLabel, assertProfileName, checkAdoptedPath, homeFrom, isInside } from './paths.ts';
-import type { Setup } from './setup-model.ts';
+import { ownEntry, type Setup } from './setup-model.ts';
+import type { RehashResult } from './rehash.ts';
 import { entryPath, layoutOf, profilePath, profilesDir, writeProfileFile } from './store.ts';
 import { CREDENTIAL_ENV, managedVars, seedFiles, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
@@ -17,6 +18,8 @@ export interface ProfileChange {
   /** Folders created by this call. */
   created: string[];
   warnings: Warning[];
+  /** The shims' regeneration, when there was one. */
+  rehashed?: RehashResult;
 }
 
 /**
@@ -24,7 +27,7 @@ export interface ProfileChange {
  * whether `profiles/<name>/` is a held folder left by `remove` (reused, with a warning).
  */
 async function claimName(s: Setup, root: string, name: string): Promise<boolean> {
-  const e = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+  const e = ownEntry(s, name);
   const held = layoutOf(s)?.held[name];
   if (held?.for !== undefined)
     throw new AgentenvError(
@@ -64,8 +67,7 @@ export async function createProfile(
     label?: string;
     tools?: readonly ToolId[];
     auth?: ToolConfig['auth'];
-    /** false: the caller regenerates the shims itself (default true, when the root has shims). */
-    rehash?: boolean;
+    rehash?: ChangeOptions['rehash'];
   } = {},
 ): Promise<ProfileChange> {
   assertProfileName(name);
@@ -79,7 +81,7 @@ export async function createProfile(
     const pdir = profilePath(root, name);
     await ensureDir(profilesDir(root), 0o700);
     await ensureDir(pdir, 0o700);
-    if (reuse) await fs.rm(path.join(pdir, 'held'), { force: true });
+    if (reuse) await writeProfileFile(root, name, 'held', undefined);
     for (const id of tools) {
       const t = TOOLS[id];
       const at = entryPath(root, name, id);
@@ -113,13 +115,16 @@ export async function createProfile(
     }
     if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
   });
-  return { setup: done.setup, created, warnings };
+  return { setup: done.setup, created, warnings, rehashed: done.rehashed };
 }
 
 /** The folders your normal setup uses, for warnings. */
 export function systemFolders(env: Env): Record<ToolId, string> {
   const home = homeFrom(env);
-  return { claude: path.join(home, '.claude'), codex: path.join(home, '.codex') };
+  return Object.fromEntries(TOOL_IDS.map((id) => [id, path.join(home, TOOLS[id].systemFolder)])) as Record<
+    ToolId,
+    string
+  >;
 }
 
 /**
@@ -131,8 +136,8 @@ export function systemFolders(env: Env): Record<ToolId, string> {
 export async function linkProfile(
   name: string,
   dirs: Partial<Record<ToolId, string>>,
-  opts: { root?: string; env?: Env; label?: string; rehash?: boolean } = {},
-): Promise<{ setup: Setup; warnings: Warning[] }> {
+  opts: { root?: string; env?: Env; label?: string; rehash?: ChangeOptions['rehash'] } = {},
+): Promise<{ setup: Setup; warnings: Warning[]; rehashed?: RehashResult }> {
   assertProfileName(name);
   if (opts.label !== undefined) assertLabel(opts.label);
   const entries = Object.entries(dirs).filter((e): e is [ToolId, string] => e[1] !== undefined);
@@ -147,7 +152,7 @@ export async function linkProfile(
   const done = await change({ root: opts.root, env, rehash: opts.rehash }, async (s) => {
     const root = s.root;
     const reuse = await claimName(s, root, name);
-    const current = Object.hasOwn(s.profiles, name) ? s.profiles[name] : undefined;
+    const current = ownEntry(s, name);
     const plan: Array<[ToolId, string]> = [];
     for (const [id, dir] of entries) {
       const t = TOOLS[id];
@@ -225,7 +230,7 @@ export async function linkProfile(
     await ensureDir(profilesDir(root), 0o700);
     await ensureDir(pdir, 0o700);
     if (reuse) {
-      await fs.rm(path.join(pdir, 'held'), { force: true });
+      await writeProfileFile(root, name, 'held', undefined);
       warnings.push({
         code: 'reused-folder',
         message: `${pdir} was left by a removed profile; any folders still in it belong to "${name}" again`,
@@ -234,7 +239,17 @@ export async function linkProfile(
     for (const [id, dir] of plan) await fs.symlink(dir, entryPath(root, name, id));
     if (opts.label !== undefined) await writeProfileFile(root, name, 'label', opts.label);
   });
-  return { setup: done.setup, warnings };
+  return { setup: done.setup, warnings, rehashed: done.rehashed };
+}
+
+/** A JSON object's text as that object; undefined for anything else. */
+function parseObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const json: unknown = JSON.parse(text);
+    return isObject(json) ? json : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 const CLAUDE_COPY = ['settings.json', 'CLAUDE.md', 'commands', 'skills', 'agents'];
@@ -246,14 +261,8 @@ const CLAUDE_COPY = ['settings.json', 'CLAUDE.md', 'commands', 'skills', 'agents
  * undefined when the text isn't a JSON object.
  */
 export function cleanClaudeSettings(text: string): { text: string; removed: string[] } | undefined {
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-  if (!isObject(json)) return undefined;
-  const obj = json;
+  const obj = parseObject(text);
+  if (!obj) return undefined;
   const t = TOOLS.claude;
   const removed: string[] = [];
   for (const k of t.settingsCredentialKeys ?? []) {
@@ -322,15 +331,9 @@ export async function copyClaudeSetup(from: string, to: string): Promise<{ copie
 
 /** Names (never values) of credential settings in a Claude settings.json. */
 export function settingsCredentialFindings(text: string): string[] {
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return [];
-  }
-  if (!isObject(json)) return [];
+  const obj = parseObject(text);
+  if (!obj) return [];
   const out: string[] = [];
-  const obj = json;
   const helpers = (TOOLS.claude.settingsCredentialKeys ?? []).filter((k) => obj[k] !== undefined);
   if (helpers.length) out.push(`sets ${helpers.join(', ')}, which can bring an API key or another login back`);
   const envBlock = obj.env;

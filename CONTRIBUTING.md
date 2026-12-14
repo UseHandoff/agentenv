@@ -35,9 +35,8 @@ shims back to the front of PATH at each prompt, or run `agentenv-sh-` plugins).
 - **Shims use shell builtins only.** No `$(…)`, backticks or external commands in generated shims; the tests check.
   (Arithmetic `$((…))` is a builtin and fine.)
 - **A new tool is data.** Add an entry to `src/tools.ts` (see `ToolDef`) plus tests, not new logic.
-
-- **One regeneration per change.** A command that changes the setup passes `rehash: false` to the library call and
-  regenerates the shims once itself, so the folder it runs in is known and a project's own binary is never baked in.
+- **One regeneration per change.** The library call that changes the setup regenerates the shims itself, under the same
+  lock. Commands pass `changeOptions(ctx)` and print its `rehashed` result with `reportRehash`.
 
 ## Pull requests
 

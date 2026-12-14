@@ -1,5 +1,4 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -20,7 +19,7 @@ import {
   unlinkTool,
 } from '../src/setup.ts';
 import { layoutOf } from '../src/store.ts';
-import { diffFingerprints, fingerprint, POSIX } from './helpers/sandbox.ts';
+import { diffFingerprints, fingerprint, POSIX, tempHome } from './helpers/sandbox.ts';
 
 /**
  * Profiles are folders, like rbenv's versions: what the reader makes of each kind of entry, the exact spelling a
@@ -34,12 +33,7 @@ let project: string;
 let env: Record<string, string>;
 
 beforeEach(async () => {
-  base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agentenv-layout-')));
-  home = path.join(base, 'home');
-  root = path.join(home, '.agentenv');
-  project = path.join(home, 'Code', 'acme');
-  await fs.mkdir(project, { recursive: true });
-  env = { HOME: home };
+  ({ base, home, root, project, env } = await tempHome());
 });
 
 afterEach(async () => {

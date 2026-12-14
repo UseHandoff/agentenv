@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { findOnPath, searchPath } from './bin.ts';
-import { indexFolders, keysAt, walkSteps } from './folders.ts';
+import { indexFolders, keysAt } from './folders.ts';
 import { installedVersion, launcherFile } from './install.ts';
 import { ensureDir, errorMessage, lstatOrUndefined, readTextOrUndefined, realpathOrSelf } from './fsutil.ts';
 import { bakedRealPath } from './gen/shim.ts';
@@ -14,10 +14,10 @@ import { projectFolders, shimsDir, staleFiles, UNSUPPORTED_PLATFORM } from './re
 import { isHandSet, resolveProfile } from './resolve.ts';
 import { entryFor, isKnown, type Setup } from './setup-model.ts';
 import { findShellInit, loadLine, pathLine, shellOf, startupFileFor, tildePath } from './shell-init.ts';
-import { emptySetup, layoutOf, readConfigFile, readLayout, realRoot } from './store.ts';
+import { emptySetup, entryPath, layoutOf, readConfigFile, readLayout, realRoot } from './store.ts';
 import { runCapture } from './status.ts';
 import { shellQuote as shq } from './text.ts';
-import { TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import { allCredentialVars, managedVars, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 import { compareVersions } from './version.ts';
 
@@ -60,13 +60,13 @@ const STARTUP_FILES = [
   '.config/fish/config.fish',
 ];
 
-const GLOBAL_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'CODEX_SQLITE_HOME'];
+/** Variables that redirect every profile's account state. */
+const SHARED_STATE_VARS = TOOL_IDS.flatMap((id) => TOOLS[id].alwaysUnset);
+const GLOBAL_VARS = [...TOOL_IDS.map((id) => TOOLS[id].homeVar), ...SHARED_STATE_VARS];
 
 /** What each section looks at, and where it reports. */
 interface Scope {
   root: string;
-  /** The root with symlinks resolved. */
-  rr: string;
   env: Env;
   cwd: string;
   home: string;
@@ -82,7 +82,7 @@ export async function doctor(opts: DoctorOptions): Promise<DoctorReport> {
     void checks.push(fix === undefined ? { level, area, message } : { level, area, message, fix });
   const rr = await realRoot(root);
   const { setup, exists } = await readSetup(root, rr, add);
-  const scope: Scope = { root, rr, env, cwd, home: homeFrom(env), setup, add };
+  const scope: Scope = { root, env, cwd, home: homeFrom(env), setup, add };
   const reals = await checkInstall(scope, exists, opts.self);
   await checkEnvironment(scope);
   await checkProfiles(scope);
@@ -140,7 +140,7 @@ async function checkInstall(
     const t = TOOLS[id];
     const shim = path.join(sd, t.bin);
     const text = await readTextOrUndefined(shim);
-    const now = (await searchPath(t.bin, env, { skipDirs: [sd, sdReal], avoid })).file;
+    const now = (await searchPath(t.bin, env, { skipDirs: [sd], avoid })).file;
     if (now) reals[id] = now;
     if (text === undefined) {
       add('warn', 'install', `${t.bin} has no shim, so it runs without agentenv`, 'agentenv rehash');
@@ -184,7 +184,7 @@ async function checkInstall(
   );
   const stale = await staleFiles(root, setup, env);
   if (stale.length) add('warn', 'install', `out of date: ${stale.join(', ')}`, 'agentenv rehash');
-  const other = await findOnPath('agentenv', env, { skipDirs: [sd, sdReal] });
+  const other = await findOnPath('agentenv', env, { skipDirs: [sd] });
   if (other && self && !(await sameAgentenv(other, self))) {
     add('warn', 'install', `another agentenv on PATH (${other}) runs instead of this one (${self})`);
   }
@@ -211,8 +211,7 @@ async function checkInstall(
 }
 
 /** Variables that pick an account or redirect a sign-in: in this shell, for GUI apps, and in startup files. */
-async function checkEnvironment({ root, rr, env, home, setup, add }: Scope): Promise<void> {
-  const roots = [root, rr];
+async function checkEnvironment({ env, home, setup, add }: Scope): Promise<void> {
   for (const id of TOOL_IDS) {
     const v = TOOLS[id].homeVar;
     const value = env[v];
@@ -220,7 +219,7 @@ async function checkEnvironment({ root, rr, env, home, setup, add }: Scope): Pro
     if (value === '') add('warn', 'environment', `${v} is set but empty; agentenv treats it as unset`, `unset ${v}`);
     else if (value.startsWith('~') || !path.isAbsolute(value))
       add('warn', 'environment', `${v} is not an absolute path ("~" is not expanded)`);
-    else if (isHandSet(setup, id, env, { roots }))
+    else if (isHandSet(setup, id, env))
       add(
         'warn',
         'environment',
@@ -228,12 +227,12 @@ async function checkEnvironment({ root, rr, env, home, setup, add }: Scope): Pro
         setup.settings.respectHandSetEnv ? `unset ${v}` : undefined,
       );
   }
-  for (const v of ['CLAUDE_SECURESTORAGE_CONFIG_DIR', 'CODEX_SQLITE_HOME']) {
+  for (const v of SHARED_STATE_VARS) {
     if (env[v] !== undefined) {
       add(
         'problem',
         'environment',
-        `${v} is set: it makes every profile share one ${v.startsWith('CLAUDE') ? 'login' : 'state database'} (shims remove it)`,
+        `${v} is set: it makes every profile share one account state (shims remove it)`,
         `unset ${v}`,
       );
     }
@@ -321,7 +320,7 @@ async function checkProfiles({ root, env, cwd, home, setup, add }: Scope): Promi
           `${where} can't be used: ${tc.broken}`,
           ours
             ? `move ${dir} away, then: agentenv add ${name} --tools ${id}`
-            : `fix the link ${path.join(root, 'profiles', name, TOOLS[id].folder)} (it must be an absolute path to a folder), or: agentenv remove ${name}`,
+            : `fix the link ${entryPath(root, name, id)} (it must be an absolute path to a folder), or: agentenv remove ${name}`,
         );
         continue;
       }
@@ -391,8 +390,6 @@ async function checkProfiles({ root, env, cwd, home, setup, add }: Scope): Promi
 
 /** Sign-ins several profiles would share (without reading the Keychain). */
 async function checkSharedLogins({ env, setup, add }: Scope): Promise<void> {
-  if (env.CLAUDE_SECURESTORAGE_CONFIG_DIR !== undefined)
-    add('problem', 'shared logins', 'CLAUDE_SECURESTORAGE_CONFIG_DIR is set: every profile uses one Claude login');
   if (process.platform === 'darwin') {
     const user = env.USER ?? os.userInfo().username;
     for (const f of [
@@ -425,9 +422,9 @@ async function checkSharedLogins({ env, setup, add }: Scope): Promise<void> {
   }
 }
 
-async function checkVersions({ root, rr, env, add }: Scope, reals: Partial<Record<ToolId, string>>): Promise<void> {
+async function checkVersions({ root, env, add }: Scope, reals: Partial<Record<ToolId, string>>): Promise<void> {
   for (const id of TOOL_IDS) {
-    const real = reals[id] ?? (await findOnPath(TOOLS[id].bin, env, { skipDirs: [shimsDir(root), shimsDir(rr)] }));
+    const real = reals[id] ?? (await findOnPath(TOOLS[id].bin, env, { skipDirs: [shimsDir(root)] }));
     if (!real) continue;
     const v = await probeVersion(id, real, root, env);
     if (!v) add('info', 'versions', `could not read the ${TOOLS[id].bin} version`);
@@ -452,8 +449,7 @@ async function checkVersions({ root, rr, env, add }: Scope, reals: Partial<Recor
 /** The `.agentenv` files on the way up, and names that are gone. False when no profile can be worked out here. */
 async function checkFolders({ root, env, cwd, setup, add }: Scope): Promise<boolean> {
   const trusted = await indexFolders(Object.keys(setup.trusted));
-  for (const { dir: d, quiet } of await walkSteps(cwd)) {
-    if (quiet) continue;
+  for (const d of ancestors(await realpathOrSelf(cwd))) {
     const pin = await readPin(d);
     if (pin.kind === 'invalid') add('warn', 'folders', `${pin.file} is ignored: ${pin.reason}`);
     else if (pin.kind === 'ok') {
@@ -562,12 +558,7 @@ async function projectClaudeSettings(cwd: string, home: string): Promise<Array<[
 
 /** The environment for probes: no credential or account variables. */
 function cleanEnv(env: Env): Record<string, string> {
-  const drop = new Set([
-    ...TOOL_IDS.flatMap((id) => [...TOOLS[id].credentialEnv, ...TOOLS[id].alwaysUnset]),
-    'CLAUDE_CONFIG_DIR',
-    'CODEX_HOME',
-    'ANTHROPIC_CONFIG_DIR',
-  ]);
+  const drop = new Set([...allCredentialVars(), ...TOOL_IDS.flatMap((id) => managedVars(TOOLS[id]))]);
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) if (v !== undefined && !drop.has(k)) out[k] = v;
   return out;

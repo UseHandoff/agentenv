@@ -4,7 +4,7 @@ import { PIN_MAX_LINES } from '../pin.ts';
 import type { FolderKey } from '../folders.ts';
 import type { ShellModel } from './model.ts';
 import { fishq, walkKey } from './quote.ts';
-import { hasLabelCheck, headerLines } from './shim.ts';
+import { CONFIG_COMMANDS, hasLabelCheck, headerLines } from './shim.ts';
 
 /** A fish condition: folder "$d" (lower-cased in "$dl") is `fk`. */
 function fishFolderTest(fk: FolderKey): string {
@@ -298,7 +298,7 @@ export function generateFishHook(m: ShellModel): string {
   L.push('    command agentenv $argv');
   L.push('    set -l s $status');
   L.push('    switch "$argv[1]"');
-  L.push('        case init add adopt link migrate remove rename global local trust label rehash');
+  L.push(`        case ${CONFIG_COMMANDS.join(' ')}`);
   L.push(`            test -f ${fishq(file)}; and source ${fishq(file)}`);
   L.push('    end');
   L.push('    return $s');

@@ -59,10 +59,7 @@ async function pluginInfo(file: string): Promise<{ summary?: string; usage?: str
 
 /** Runs a plugin with AGENTENV_ROOT (and AGENTENV_DIR, the folder you're in) and waits for it. */
 export async function runPlugin(ctx: Ctx, file: string, args: readonly string[], o: { capture?: boolean } = {}) {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(ctx.env)) if (v !== undefined) env[k] = v;
-  env.AGENTENV_ROOT = ctx.root;
-  if (!env.AGENTENV_DIR) env.AGENTENV_DIR = ctx.cwd;
+  const env = { ...ctx.env, AGENTENV_ROOT: ctx.root, AGENTENV_DIR: ctx.env.AGENTENV_DIR || ctx.cwd };
   return new Promise<{ code: number; stdout: string }>((resolve) => {
     const child = spawn(file, [...args], {
       stdio: ['inherit', o.capture ? 'pipe' : 'inherit', 'inherit'],

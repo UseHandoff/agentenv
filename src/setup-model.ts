@@ -139,11 +139,24 @@ export function assertKnown(setup: Setup, name: string): void {
   if (!isKnown(setup, name)) throw unknownProfile(name);
 }
 
+/** The entry `profiles/<name>` itself has (an alias is not followed). Safe for names like "constructor". */
+export function ownEntry(setup: Setup, name: string): ProfileEntry | undefined {
+  return Object.hasOwn(setup.profiles, name) ? setup.profiles[name] : undefined;
+}
+
+/** The error for a tool the profile has no folder for. */
+export function toolNotInProfile(profile: string, tool: ToolId): AgentenvError {
+  return new AgentenvError('tool-not-in-profile', `profile "${profile}" has no ${TOOLS[tool].bin} folder`, {
+    exitCode: EXIT.toolNotInProfile,
+    hint: `run: agentenv add ${profile} --tools ${tool}, or: agentenv link ${profile} --${tool} <folder>`,
+  });
+}
+
 /** The entry a name runs as: the profile itself, or the one an alias names (one step, never a loop). */
 export function entryFor(setup: Setup, name: string): ProfileEntry | undefined {
-  const e = Object.hasOwn(setup.profiles, name) ? setup.profiles[name] : undefined;
+  const e = ownEntry(setup, name);
   if (e?.aliasOf === undefined) return e;
-  const target = Object.hasOwn(setup.profiles, e.aliasOf) ? setup.profiles[e.aliasOf] : undefined;
+  const target = ownEntry(setup, e.aliasOf);
   return target?.aliasOf === undefined ? target : undefined;
 }
 

@@ -6,7 +6,7 @@ import { homeFrom } from '../paths.ts';
 import { isHandSet } from '../resolve.ts';
 import { hookText, shellModel, SHELLS, shimsDir, shPlugins, type Shell } from '../rehash.ts';
 import { initShell, loadLine, pathLine, removeShellInit, shellOf, startupFileFor, tildePath } from '../shell-init.ts';
-import { ensureRoot, ensureStub, realRoot } from '../store.ts';
+import { ensureRoot, ensureStub } from '../store.ts';
 import { allCredentialVars, FLAGGED_ENV, TOOL_IDS, TOOLS } from '../tools.ts';
 import { load, note, parse, regenerate, shq, table, usage, type Ctx } from './context.ts';
 import { runHooks } from './run.ts';
@@ -60,14 +60,12 @@ export async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
     ctx.out(`Note: ${r.unsupported}.`);
     return 0;
   }
-  const found = r.shims.filter((s) => s.real).map((s) => TOOLS[s.tool].bin);
   const missing = r.shims.filter((s) => !s.real).map((s) => TOOLS[s.tool].bin);
   ctx.out(`Shims: ${r.shims.map((s) => TOOLS[s.tool].bin).join(', ')} (in ${shimsDir(ctx.root)})`);
   if (missing.length)
     ctx.out(
       `Not installed yet: ${missing.join(', ')}. Its shim stops with a clear error until you install it; then run: agentenv rehash`,
     );
-  else if (!found.length) ctx.out('No tools found on PATH.');
   ctx.out('');
   if (shell && !values.print) {
     const res = await initShell({ home, shell, root: ctx.root, env: ctx.env });
@@ -105,8 +103,7 @@ export async function cmdInit(ctx: Ctx, args: string[]): Promise<number> {
     ctx.out('Or let agentenv add it for your shell: agentenv init zsh (or bash, fish)');
   }
 
-  const roots = [ctx.root, await realRoot(ctx.root)];
-  const handSet = TOOL_IDS.filter((id) => isHandSet(setup, id, ctx.env, { roots }));
+  const handSet = TOOL_IDS.filter((id) => isHandSet(setup, id, ctx.env));
   if (handSet.length) {
     ctx.out('');
     ctx.out('You already point tools at their own folders:');

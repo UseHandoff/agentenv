@@ -6,8 +6,21 @@ import { describeSource, resolveProfile } from '../resolve.ts';
 import { listProfiles, removeProfile, renameProfile, toolFolder } from '../setup.ts';
 import type { Setup } from '../setup-model.ts';
 import { describeSignIn, neutralDir, toolSignIn } from '../status.ts';
-import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
-import { load, note, parse, printWarnings, regenerate, shq, table, usage, warn, type Ctx } from './context.ts';
+import { TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
+import {
+  changeOptions,
+  load,
+  note,
+  parse,
+  printWarnings,
+  reportRehash,
+  shq,
+  table,
+  toolId,
+  usage,
+  warn,
+  type Ctx,
+} from './context.ts';
 import { toolBinary } from './run.ts';
 
 function parseTools(ctx: Ctx, value: string | undefined): ToolId[] | undefined {
@@ -16,10 +29,8 @@ function parseTools(ctx: Ctx, value: string | undefined): ToolId[] | undefined {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  for (const id of ids)
-    if (!isToolId(id)) throw usage(`unknown tool "${id}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
   if (!ids.length) throw usage('--tools needs at least one tool', ctx.command);
-  return ids as ToolId[];
+  return ids.map((id) => toolId(ctx, id));
 }
 
 /** The Claude folder `--copy-from` names: your normal one (`system`), or a profile's (its other names too). */
@@ -47,9 +58,7 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
   const copyFrom = values['copy-from'];
   const from = copyFrom === undefined ? undefined : claudeFolder(ctx, setup, copyFrom);
   const change = await createProfile(name, {
-    root: ctx.root,
-    env: ctx.env,
-    rehash: false,
+    ...changeOptions(ctx),
     ...(values.label !== undefined ? { label: values.label } : {}),
     ...(tools ? { tools } : {}),
   });
@@ -67,7 +76,7 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
     }
   }
 
-  await regenerate(ctx);
+  reportRehash(ctx, change.rehashed);
   ctx.out(`${before ? 'Updated' : 'Created'} profile "${name}"${p?.label ? ` (label: ${p.label})` : ''}:`);
   for (const line of table(
     TOOL_IDS.filter((id) => p?.tools[id]).map((id) => {
@@ -87,31 +96,32 @@ export async function cmdAdd(ctx: Ctx, args: string[]): Promise<number> {
   return 0;
 }
 
+/** `--claude DIR`, `--codex DIR`: one option per tool. */
+const folderOptions = Object.fromEntries(TOOL_IDS.map((id) => [id, { type: 'string' }])) as Record<
+  ToolId,
+  { type: 'string' }
+>;
+
 export async function cmdLink(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(
     ctx,
     args,
-    {
-      claude: { type: 'string' },
-      codex: { type: 'string' },
-      label: { type: 'string' },
-      check: { type: 'boolean' },
-    },
+    { ...folderOptions, label: { type: 'string' }, check: { type: 'boolean' } },
     1,
   );
   const name = positionals[0];
   if (!name) throw usage('give the profile a name', ctx.command);
   const dirs: Partial<Record<ToolId, string>> = {};
-  if (values.claude !== undefined) dirs.claude = values.claude;
-  if (values.codex !== undefined) dirs.codex = values.codex;
+  for (const id of TOOL_IDS) {
+    const dir = values[id];
+    if (dir !== undefined) dirs[id] = dir;
+  }
   const change = await linkProfile(name, dirs, {
-    root: ctx.root,
-    env: ctx.env,
-    rehash: false,
+    ...changeOptions(ctx),
     ...(values.label !== undefined ? { label: values.label } : {}),
   });
   printWarnings(ctx, change.warnings);
-  await regenerate(ctx);
+  reportRehash(ctx, change.rehashed);
   ctx.out(
     `Linked into profile "${name}". The folders stay where they are: agentenv moved, copied and wrote nothing in them.`,
   );
@@ -140,8 +150,8 @@ export async function cmdRemove(ctx: Ctx, args: string[]): Promise<number> {
   const { positionals } = parse(ctx, args, {}, 1);
   const name = positionals[0];
   if (!name) throw usage('give the profile to remove', ctx.command);
-  const res = await removeProfile(name, { root: ctx.root, env: ctx.env, rehash: false });
-  await regenerate(ctx);
+  const res = await removeProfile(name, changeOptions(ctx));
+  reportRehash(ctx, res.rehashed);
   ctx.out(`Removed profile "${name}". Nothing of yours was deleted.`);
   if (res.wasGlobal) ctx.out('It was the global profile; the global profile is now "system" (your normal setup).');
   if (res.removedRules.length) ctx.out(`Folder rules removed: ${res.removedRules.join(', ')}`);
@@ -183,12 +193,10 @@ export async function cmdRename(ctx: Ctx, args: string[]): Promise<number> {
   const [from, to] = positionals;
   if (!from || !to) throw usage('give the old and the new name', ctx.command);
   const res = await renameProfile(from, to, {
-    root: ctx.root,
-    env: ctx.env,
-    rehash: false,
+    ...changeOptions(ctx),
     alias: !values['no-alias'],
   });
-  await regenerate(ctx);
+  reportRehash(ctx, res.rehashed);
   ctx.out(`Renamed profile "${from}" to "${to}". Its folders stay where they are.`);
   if (!values['no-alias']) ctx.out(`"${from}" keeps working as another name for "${to}".`);
   for (const f of res.rewritten) ctx.out(`  updated ${f}`);
@@ -197,17 +205,6 @@ export async function cmdRename(ctx: Ctx, args: string[]): Promise<number> {
     for (const d of res.left) ctx.out(`  cd ${shq(d)} && agentenv local ${to}`);
   }
   return 0;
-}
-
-export function profilesJson(setup: Setup): unknown[] {
-  return listProfiles(setup).map((e) => ({
-    name: e.name,
-    ...(e.aliasOf !== undefined && { aliasOf: e.aliasOf }),
-    ...(e.label !== undefined && { label: e.label }),
-    tools: e.tools,
-    ...(e.console && { console: e.console }),
-    keepEnv: e.keepEnv,
-  }));
 }
 
 export async function cmdProfiles(ctx: Ctx, args: string[]): Promise<number> {
@@ -226,7 +223,7 @@ export async function cmdProfiles(ctx: Ctx, args: string[]): Promise<number> {
   const res = await resolveProfile(ctx.cwd, { env: ctx.env, root: ctx.root, setup });
   if (values.json) {
     ctx.out(
-      JSON.stringify({ current: res.profile, global: setup.global ?? SYSTEM, profiles: profilesJson(setup) }, null, 2),
+      JSON.stringify({ current: res.profile, global: setup.global ?? SYSTEM, profiles: listProfiles(setup) }, null, 2),
     );
     return 0;
   }

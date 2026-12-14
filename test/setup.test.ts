@@ -1,5 +1,4 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -19,6 +18,7 @@ import {
   toolFolder,
   unlinkTool,
 } from '../src/setup.ts';
+import { tempHome } from './helpers/sandbox.ts';
 
 /**
  * The library's setup API over the folder layout: read your setup, the exact folder a tool gets, link a
@@ -32,12 +32,7 @@ let project: string;
 let env: Record<string, string>;
 
 beforeEach(async () => {
-  base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agentenv-setup-')));
-  home = path.join(base, 'home');
-  root = path.join(home, '.agentenv');
-  project = path.join(home, 'Code', 'acme');
-  await fs.mkdir(project, { recursive: true });
-  env = { HOME: home };
+  ({ base, home, root, project, env } = await tempHome());
 });
 
 afterEach(async () => {

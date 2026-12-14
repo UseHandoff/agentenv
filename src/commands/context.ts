@@ -5,7 +5,7 @@ import { AgentenvError, EXIT, type Warning } from '../errors.ts';
 import { rehash, staleFiles, type RehashResult } from '../rehash.ts';
 import type { Setup } from '../setup-model.ts';
 import { readConfigFile, readLayout } from '../store.ts';
-import { TOOLS } from '../tools.ts';
+import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
 import type { Env } from '../types.ts';
 
 export { shellQuote as shq } from '../text.ts';
@@ -124,6 +124,12 @@ export function usage(message: string, command?: string): AgentenvError {
   });
 }
 
+/** A tool named on the command line. */
+export function toolId(ctx: Ctx, value: string): ToolId {
+  if (!isToolId(value)) throw usage(`unknown tool "${value}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
+  return value;
+}
+
 type Options = NonNullable<ParseArgsConfig['options']>;
 
 /** Strict option parsing for a subcommand, with errors that name the command and its usage. */
@@ -158,33 +164,42 @@ export async function load(ctx: Ctx): Promise<{ setup: Setup; exists: boolean }>
   return { setup, exists: cfg.kind !== 'none' || Object.keys(setup.profiles).length > 0 };
 }
 
-/**
- * Regenerates shims and hook files after a change. Each shim keeps the binary it already runs (see
- * RehashOptions.refresh); a line says so whenever that binary changes. The setup is read again under the lock, so a
- * slower process never puts back shims for an older one.
- */
+/** Regenerates shims and hook files, and says what changed. `refresh`: look the tools up on PATH again. */
 export async function regenerate(ctx: Ctx, opts: { refresh?: boolean } = {}): Promise<RehashResult> {
   const r = await rehash({ root: ctx.root, env: ctx.env, cwd: ctx.physicalCwd, ...opts });
-  printWarnings(ctx, r.warnings);
-  if (!opts.refresh) {
-    for (const s of r.shims) {
-      if (s.previous === undefined) continue;
-      const bin = TOOLS[s.tool].bin;
-      if (s.real !== undefined) note(ctx, `the ${bin} shim now runs ${s.real} (${s.previous} is gone)`);
-      else
-        warn(
-          ctx,
-          `${s.previous} is gone and ${bin} is not on PATH; the ${bin} shim stops with an error until you reinstall it`,
-        );
-    }
-  }
+  if (opts.refresh) printWarnings(ctx, r.warnings);
+  else reportRehash(ctx, r);
   return r;
 }
 
-/** Makes a change under the lock (an old setup moves to folders first), then regenerates shims and hook files. */
+/**
+ * Says what regenerating the shims after a change did. Each shim keeps the binary it already runs (see
+ * RehashOptions.refresh); a line says so whenever that binary changes.
+ */
+export function reportRehash(ctx: Ctx, r: RehashResult | undefined): void {
+  if (!r) return;
+  printWarnings(ctx, r.warnings);
+  for (const s of r.shims) {
+    if (s.previous === undefined) continue;
+    const bin = TOOLS[s.tool].bin;
+    if (s.real !== undefined) note(ctx, `the ${bin} shim now runs ${s.real} (${s.previous} is gone)`);
+    else
+      warn(
+        ctx,
+        `${s.previous} is gone and ${bin} is not on PATH; the ${bin} shim stops with an error until you reinstall it`,
+      );
+  }
+}
+
+/** What every command that changes the setup passes: the shims are regenerated with the change, made if needed. */
+export function changeOptions(ctx: Ctx): { root: string; env: Env; rehash: true } {
+  return { root: ctx.root, env: ctx.env, rehash: true };
+}
+
+/** Makes a change under the lock (an old setup moves to folders first), with the shims and hook files. */
 export async function commit<T>(ctx: Ctx, fn: (setup: Setup) => Promise<T>): Promise<{ value: T; setup: Setup }> {
-  const done = await change({ root: ctx.root, env: ctx.env, rehash: false }, fn);
-  await regenerate(ctx);
+  const done = await change(changeOptions(ctx), fn);
+  reportRehash(ctx, done.rehashed);
   return done;
 }
 

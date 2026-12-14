@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { keychainNames } from '../src/keychain.ts';
 import { loadSetup } from '../src/setup.ts';
 import { shellQuote } from '../src/text.ts';
-import { fakeOutput, fingerprint, diffFingerprints, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
+import { fakeOutput, fingerprint, diffFingerprints, POSIX, runOk, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 let acme: string;
@@ -17,11 +17,7 @@ beforeEach(async () => {
 });
 afterEach(() => sb.cleanup());
 
-async function ok(args: string[], opts: { cwd?: string; env?: Record<string, string | undefined> } = {}) {
-  const r = await sb.run(args, opts);
-  expect(r.code, `agentenv ${args.join(' ')}\n${r.stdout}\n${r.stderr}`).toBe(0);
-  return r;
-}
+const ok = (args: string[], opts?: Parameters<typeof runOk>[2]) => runOk(sb, args, opts);
 
 /** The setup as agentenv reads it, as plain JSON (tests poke at it freely). */
 async function config() {
@@ -183,7 +179,7 @@ describe.skipIf(!POSIX)('setup commands', () => {
     for (const root of [path.join(sb.home, '.claude', 'agentenv'), path.join(sb.home, '.codex-work', 'x')]) {
       const r = await sb.run(['init'], { env: { AGENTENV_ROOT: root } });
       expect(r.code).toBe(2);
-      expect(r.stderr).toMatch(/AGENTENV_ROOT can't be .*part of your (Claude Code|Codex) setup/);
+      expect(r.stderr).toMatch(/AGENTENV_ROOT can't be .*part of your (Claude Code|Codex CLI) setup/);
       await expect(fs.access(root)).rejects.toThrow();
     }
     const quoted = path.join(sb.home, "it's");

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { keychainNames } from '../src/keychain.ts';
-import { fakeOutput, POSIX, sandbox, type Sandbox } from './helpers/sandbox.ts';
+import { fakeOutput, POSIX, posixShells, sandbox, type Sandbox } from './helpers/sandbox.ts';
 
 /**
  * Shims on the folder layout (L33, L34), under every POSIX shell found: aliases run as their profile, a linked folder
@@ -41,18 +41,7 @@ beforeAll(async () => {
 });
 afterAll(() => sb?.cleanup());
 
-const CANDIDATES = ['/bin/sh', '/bin/bash', '/bin/zsh', '/bin/dash', '/usr/bin/dash', '/usr/bin/zsh'];
-const SHELLS: string[] = [];
-if (POSIX) {
-  const seen = new Set<string>();
-  for (const s of CANDIDATES) {
-    const real = await fs.realpath(s).catch(() => undefined);
-    if (real && !seen.has(path.basename(s))) {
-      seen.add(path.basename(s));
-      SHELLS.push(s);
-    }
-  }
-}
+const SHELLS = await posixShells();
 
 describe.skipIf(!POSIX)('shims on the folder layout', () => {
   it('stay builtins-only (sh -n, no command substitution) and name their version', async () => {

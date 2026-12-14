@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { bakedRealPath } from '../src/gen/shim.ts';
 import { createProfile } from '../src/profiles.ts';
-import { POSIX, sandbox, writeFakeTool, type Sandbox } from './helpers/sandbox.ts';
+import { fakeOutput, POSIX, runOk, sandbox, writeFakeTool, type Sandbox } from './helpers/sandbox.ts';
 
 let sb: Sandbox;
 
@@ -14,11 +14,7 @@ beforeEach(async () => {
 });
 afterEach(() => sb.cleanup());
 
-async function ok(args: string[], opts: { cwd?: string; env?: Record<string, string | undefined> } = {}) {
-  const r = await sb.run(args, opts);
-  expect(r.code, `agentenv ${args.join(' ')}\n${r.stdout}\n${r.stderr}`).toBe(0);
-  return r;
-}
+const ok = (args: string[], opts?: Parameters<typeof runOk>[2]) => runOk(sb, args, opts);
 
 const baked = async () => bakedRealPath(await fs.readFile(path.join(sb.shims, 'claude'), 'utf8'));
 
@@ -92,6 +88,18 @@ describe.skipIf(!POSIX)('commands', () => {
     }
     expect((await sb.run(['login', 'claude', '--profile'])).stderr).toContain('--profile needs a value');
     expect(JSON.parse((await ok(['login', 'claude', '-p', 'work'])).stdout)).toMatchObject({ argv: ['auth', 'login'] });
+  });
+
+  it('login keeps the first choice for nested runs, like the shims', async () => {
+    const dir = await sb.mkdir('home/Code/app');
+    await ok(['init']);
+    await ok(['add', 'cx', '--tools', 'codex']);
+    await ok(['add', 'cl', '--tools', 'claude']);
+    await ok(['global', 'cl']);
+    await ok(['local', 'cx'], { cwd: dir });
+    const { env } = fakeOutput((await ok(['login', 'claude'], { cwd: dir })).stdout);
+    expect(env.CLAUDE_CONFIG_DIR).toBe(path.join(sb.root, 'profiles', 'cl', 'claude'));
+    expect(env.AGENTENV_PROFILE).toBe('cx');
   });
 
   it('init says "it already was" only the second time', async () => {

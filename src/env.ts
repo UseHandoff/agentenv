@@ -4,15 +4,15 @@ import { AgentenvError, EXIT } from './errors.ts';
 import { statOrUndefined } from './fsutil.ts';
 import { SYSTEM } from './paths.ts';
 import { isHandSet } from './resolve.ts';
-import { entryFor, unknownProfile, type Setup, type ToolFolder } from './setup-model.ts';
+import { entryFor, toolNotInProfile, unknownProfile, type Setup, type ToolFolder } from './setup-model.ts';
 import { readLayout, realRoot, rootFrom } from './store.ts';
-import { CONSOLE_FOLDER, managedVars, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
+import { managedVars, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 
 export interface EnvPlan {
   profile: string;
   tools: ToolId[];
-  /** Variables set (folder variables, AGENTENV_PROFILE, forced ones). */
+  /** Variables set (folder variables and AGENTENV_PROFILE). */
   set: Record<string, string>;
   /** Variables removed (never blanked). The full list, whether or not they were present. */
   unset: string[];
@@ -35,21 +35,16 @@ export function ownedPrefixes(roots: readonly string[]): string[] {
 /** The variable a profile's Console folder sets (Claude only). */
 export const CONSOLE_VAR = 'ANTHROPIC_CONFIG_DIR';
 
-/** Every value agentenv may export for the Console variable, for the `system` profile to clear. */
-export function consoleValues(setup: Setup, root: string): string[] {
-  const out = new Set<string>();
-  for (const [name, e] of Object.entries(setup.profiles)) {
-    if (e.console) out.add(e.console.dir);
-    out.add(createdFolder(root, name, CONSOLE_FOLDER));
-  }
-  return [...out];
+/** The Console folders your profiles set, for the `system` profile to clear (with everything under ownedPrefixes). */
+export function consoleValues(setup: Setup): string[] {
+  return [...new Set(Object.values(setup.profiles).flatMap((e) => (e.console ? [e.console.dir] : [])))];
 }
 
 /** True when `value` is a Console folder agentenv exported for some profile (or is empty), not one set by hand. */
 function ownConsoleValue(setup: Setup, root: string, value: string | undefined): boolean {
   if (value === undefined) return false;
   if (value === '' || ownedPrefixes([root]).some((p) => value.startsWith(p))) return true;
-  return consoleValues(setup, root).includes(value);
+  return consoleValues(setup).includes(value);
 }
 
 /** Variables that carry agentenv's own state from a shell or a parent run into the tools it starts. */
@@ -124,12 +119,7 @@ export function planEnv(
     for (const id of list) {
       const t = TOOLS[id];
       const tf: ToolFolder | undefined = e.tools[id];
-      if (!tf) {
-        throw new AgentenvError('tool-not-in-profile', `profile "${profile}" has no ${t.bin} folder`, {
-          exitCode: EXIT.toolNotInProfile,
-          hint: `run: agentenv add ${profile} --tools ${id}, or: agentenv link ${profile} --${id} <folder>`,
-        });
-      }
+      if (!tf) throw toolNotInProfile(profile, id);
       if (tf.broken) throw brokenError(profile, `${t.bin} folder`, tf.broken);
       set[t.homeVar] = tf.dir;
       if (id === 'claude' && e.console) {
@@ -147,7 +137,6 @@ export function planEnv(
         }
       }
       for (const name of t.alwaysUnset) unset.add(name);
-      for (const [k, v] of Object.entries(t.forceEnv ?? {})) set[k] = v;
     }
     if (opts.announceProfile === false) {
       for (const name of AGENTENV_STATE_ENV) unset.add(name);

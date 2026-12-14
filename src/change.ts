@@ -16,8 +16,8 @@ export interface ChangeOptions {
   root?: string;
   env?: Env;
   /**
-   * false: the caller regenerates the shims itself, once (the command line, which prints what changed). A second
-   * regeneration would hide that a shim's binary changed.
+   * Regenerating the shims after the change, under the same lock: by default when the root has shims; true: always,
+   * making them if needed; false: never (the caller does it).
    */
   rehash?: boolean;
 }
@@ -26,7 +26,7 @@ export interface Changed<T> {
   value: T;
   /** The setup as read back after the change. */
   setup: Setup;
-  /** The shims' regeneration, when the root has shims and `rehash` wasn't turned off. */
+  /** The shims' regeneration, when there was one. */
   rehashed?: RehashResult;
 }
 
@@ -61,7 +61,7 @@ export async function change<T>(o: ChangeOptions, fn: (setup: Setup) => Promise<
     await ensureStub(root);
     await writeRootFiles(root, before, rootFilesOf(s));
     const setup = await readLayout(root);
-    if (o.rehash !== false && (await statOrUndefined(shimsDir(root)))?.isDirectory()) {
+    if (o.rehash ?? (await statOrUndefined(shimsDir(root)))?.isDirectory()) {
       const rehashed = await rehash({ root, env, setup, cwd: currentFolder() });
       return { value, setup, rehashed };
     }

@@ -199,14 +199,9 @@ export async function removeShellInit(o: {
   if (!sh) return { file: null, changed: false };
   const env = o.env ?? {};
   const first = await startupFileFor(sh, o.home, env);
-  const places = [first];
-  if (sh === 'zsh' && env.ZDOTDIR) {
-    const plain = await startupFileFor(sh, o.home, { ...env, ZDOTDIR: undefined });
-    if (plain !== first) places.push(plain);
-  }
-  if (sh === 'bash')
-    for (const f of [...BASH_LOGIN_FILES, '.bashrc'])
-      if (!places.includes(path.join(o.home, f))) places.push(path.join(o.home, f));
+  const places = new Set([first]);
+  for (const f of sh === 'zsh' ? ['.zshrc'] : sh === 'bash' ? [...BASH_LOGIN_FILES, '.bashrc'] : [])
+    places.add(path.join(o.home, f));
   let result: { file: string; changed: boolean } | undefined;
   for (const file of places) {
     const text = await readTextOrUndefined(file).catch(() => undefined);

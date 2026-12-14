@@ -15,7 +15,7 @@ import { assertKnown, entryFor } from '../setup-model.ts';
 import { profilePath, realRoot } from '../store.ts';
 import { describeSignIn, neutralDir, toolSignIn, type SignInStatus } from '../status.ts';
 import { isToolId, TOOL_IDS, TOOLS, type ToolId } from '../tools.ts';
-import { load, note, parse, staleNote, table, usage, type Ctx } from './context.ts';
+import { load, note, parse, staleNote, table, toolId, usage, type Ctx } from './context.ts';
 import { toolBinary } from './run.ts';
 
 /** `agentenv which [tool]`: like `rbenv which`, the path of the binary that `claude` (or codex) runs. */
@@ -28,9 +28,7 @@ export async function cmdWhich(ctx: Ctx, args: string[]): Promise<number> {
   );
   if (values.verbose) return cmdExplain({ ...ctx, command: 'explain' }, positionals);
   const only = positionals[0];
-  if (only !== undefined && !isToolId(only))
-    throw usage(`unknown tool "${only}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
-  const ids: ToolId[] = only ? [only] : [...TOOL_IDS];
+  const ids = only === undefined ? TOOL_IDS : [toolId(ctx, only)];
   let status = 0;
   const { setup } = await load(ctx);
   for (const id of ids) {
@@ -67,9 +65,7 @@ export async function cmdWhence(ctx: Ctx, args: string[]): Promise<number> {
 /** `agentenv prefix [<name>] [--tool T]`: a profile's folder, or the exact folder a tool gets in it. */
 export async function cmdPrefix(ctx: Ctx, args: string[]): Promise<number> {
   const { values, positionals } = parse(ctx, args, { tool: { type: 'string' } }, 1);
-  const tool = values.tool;
-  if (tool !== undefined && !isToolId(tool))
-    throw usage(`unknown tool "${tool}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
+  const tool = values.tool === undefined ? undefined : toolId(ctx, values.tool);
   const { setup } = await load(ctx);
   const name =
     positionals[0] ??
@@ -121,9 +117,7 @@ export async function cmdShims(ctx: Ctx, args: string[]): Promise<number> {
 export async function cmdExplain(ctx: Ctx, args: string[]): Promise<number> {
   const { positionals } = parse(ctx, args, {}, 1);
   const only = positionals[0];
-  if (only !== undefined && !isToolId(only))
-    throw usage(`unknown tool "${only}" (known: ${TOOL_IDS.join(', ')})`, ctx.command);
-  const ids: ToolId[] = only ? [only] : [...TOOL_IDS];
+  const ids = only === undefined ? TOOL_IDS : [toolId(ctx, only)];
   const { setup, exists } = await load(ctx);
   const rr = await realRoot(ctx.root);
   await staleNote(ctx, setup, exists);

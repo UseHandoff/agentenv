@@ -398,7 +398,8 @@ Claude names its Keychain item from the literal `CLAUDE_CONFIG_DIR` text. So:
 - **Changing** (each under the lock, migrating an old root first, regenerating shims when the root has them):
   `createProfile`, `linkProfile`, `unlinkTool(name, tool, { expect })` (deletes one link, and the profile folder if
   nothing is left, only while it's a link with that text; never a real folder), `removeProfile`, `renameProfile`,
-  `pinFolder`, `unpinFolder`, `migrate({ dryRun })`. `rehash: false` leaves regenerating to the caller. A binary inside
+  `pinFolder`, `unpinFolder`, `migrate({ dryRun })`. Each returns what that did (`rehashed`); `rehash: true` makes the
+  shims if needed, `false` leaves them to the caller. A binary inside
   the folder the process runs in is never baked into a shim.
 - **Installing:** `installCommand({ root, from })` (copies a build folder holding `package.json` and `dist/`; never
   over a newer one or a `bin/agentenv` that isn't its launcher; keeps one previous build), `installedVersion`,

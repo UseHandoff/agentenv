@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { realpathOrSelf } from './fsutil.ts';
-import { ancestors } from './paths.ts';
+import { ancestors, isInside } from './paths.ts';
 
 /**
  * Folder matching shared by the CLI and the generated shell code. A folder in config.json (a pin's
@@ -92,9 +92,19 @@ export async function walkSteps(dir: string): Promise<WalkStep[]> {
   return steps;
 }
 
+/** True for a folder that can be a project: not your home folder, nor one above it. */
+export function isProjectFolder(fk: FolderKey, home: string): boolean {
+  const h = normFolder(home);
+  return fk.spellings.every((s) => s !== '/' && !isInside(h, s));
+}
+
 /** Keys in `map` that name the same folder as any of `dirs` (other spellings, case, symlinks). */
 export async function sameFolderKeys(map: Record<string, string>, dirs: readonly string[]): Promise<string[]> {
-  const index = await indexFolders(Object.keys(map));
+  return sameFolderKeysIn(await indexFolders(Object.keys(map)), dirs);
+}
+
+/** sameFolderKeys on folders already indexed, for a caller that asks more than once. */
+export async function sameFolderKeysIn(index: readonly FolderKey[], dirs: readonly string[]): Promise<string[]> {
   const out = new Set<string>();
   for (const d of dirs) for (const k of keysAt(index, d)) out.add(k);
   const reals = await Promise.all(dirs.map((d) => realpathOrSelf(d)));

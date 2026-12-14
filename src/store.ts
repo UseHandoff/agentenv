@@ -19,7 +19,7 @@ import { AgentenvError, EXIT } from './errors.ts';
 import { ensureDir, lstatOrUndefined, readTextOrUndefined, statOrUndefined, writeFileAtomic } from './fsutil.ts';
 import { CONFIG_FILE, CONFIG_VERSION, isObject, parseConfig } from './legacy.ts';
 import { checkAdoptedPath, defaultRoot, isShellSafePath, isValidName, SYSTEM } from './paths.ts';
-import { setupFromConfig, type ProfileEntry, type Setup, type ToolFolder } from './setup-model.ts';
+import { ownEntry, setupFromConfig, type ProfileEntry, type Setup, type ToolFolder } from './setup-model.ts';
 import { CONSOLE_FOLDER, ENTRY_FOLDERS, TOOL_IDS, TOOLS, type ToolId } from './tools.ts';
 import type { Env } from './types.ts';
 
@@ -334,7 +334,7 @@ export async function readLayout(root: string): Promise<Setup> {
     };
   }
   for (const a of aliases) {
-    const target = Object.hasOwn(s.profiles, a.target) ? s.profiles[a.target] : undefined;
+    const target = ownEntry(s, a.target);
     if (target && target.aliasOf === undefined && !aliases.some((b) => b.name === a.target)) {
       s.profiles[a.name] = { name: a.name, aliasOf: a.target, tools: {}, keepEnv: [] };
     } else {
@@ -408,8 +408,8 @@ export async function writeProfileFile(
         : value.length
           ? value.join('\n') + '\n'
           : null;
-  if (text === null && file !== 'held') await fs.rm(f, { force: true });
-  else await writeFileAtomic(f, text ?? '', 0o600);
+  if (text === null) await fs.rm(f, { force: true });
+  else await writeFileAtomic(f, text, 0o600);
 }
 
 /** Makes sure the stub `config.json` is there (a folder-layout root always keeps it). */

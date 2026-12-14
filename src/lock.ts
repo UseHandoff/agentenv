@@ -16,6 +16,9 @@ const HELD = new AsyncLocalStorage<ReadonlySet<string>>();
 /** A lock older than this whose process is gone is left over from a crash. */
 export const STALE_MS = 60_000;
 
+/** How long a change waits for another one to finish. */
+const WAIT_MS = 15_000;
+
 export function lockFile(root: string): string {
   return path.join(root, 'lock');
 }
@@ -63,16 +66,16 @@ async function dropStale(file: string): Promise<boolean> {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Runs `fn` while holding the root's lock. Waits up to `waitMs` for another writer, then stops ('locked'). The root
+ * Runs `fn` while holding the root's lock. Waits up to WAIT_MS for another writer, then stops ('locked'). The root
  * must exist.
  */
-export async function withLock<T>(root: string, fn: () => Promise<T>, o: { waitMs?: number } = {}): Promise<T> {
+export async function withLock<T>(root: string, fn: () => Promise<T>): Promise<T> {
   const key = path.resolve(root);
   const held = HELD.getStore();
   if (held?.has(key)) return fn();
   const file = lockFile(root);
   const text = `${process.pid} ${new Date().toISOString()} ${randomBytes(8).toString('hex')}\n`;
-  const deadline = Date.now() + (o.waitMs ?? 15_000);
+  const deadline = Date.now() + WAIT_MS;
   for (;;) {
     try {
       await fs.writeFile(file, text, { flag: 'wx', mode: 0o600 });

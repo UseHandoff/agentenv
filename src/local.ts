@@ -7,12 +7,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { change } from './change.ts';
+import { change, type ChangeOptions } from './change.ts';
 import { AgentenvError, EXIT } from './errors.ts';
 import { sameFolderKeys } from './folders.ts';
 import { lstatOrUndefined, realpathOrSelf, writeFileAtomic } from './fsutil.ts';
 import { assertShellSafePath, homeFrom, isInside, toolFolderReason } from './paths.ts';
 import { PIN_FILE, readPin } from './pin.ts';
+import type { RehashResult } from './rehash.ts';
 import { assertKnown, type Setup } from './setup-model.ts';
 import { readLayout, realRoot, rootFrom } from './store.ts';
 import { TOOL_IDS, TOOLS } from './tools.ts';
@@ -22,14 +23,13 @@ export interface LocalOptions {
   root?: string;
   /** For HOME (the tool-folder check) and AGENTENV_ROOT when `root` isn't given. */
   env?: Env;
-  /** false: the caller regenerates the shims itself (default true, when the root has shims). */
-  rehash?: boolean;
+  rehash?: ChangeOptions['rehash'];
   /** Other spellings of the folder to record too (the CLI adds $PWD's). The real path and `dir` always are. */
   spellings?: readonly string[];
 }
 
 /** The spellings of `dir` to record: its real path, `dir` as given, and any the caller adds. */
-async function spellingsOf(dir: string, extra: readonly string[] = []): Promise<string[]> {
+export async function spellingsOf(dir: string, extra: readonly string[] = []): Promise<string[]> {
   const abs = path.resolve(dir);
   const out = new Set([await realpathOrSelf(abs), abs, ...extra]);
   for (const s of out) assertShellSafePath(s, 'the folder');
@@ -72,6 +72,8 @@ export async function pinFolder(
   file: string;
   /** Your setup after the change. */
   setup: Setup;
+  /** The shims' regeneration, when there was one. */
+  rehashed?: RehashResult;
 }> {
   const root = rootFrom(opts);
   const physical = await realpathOrSelf(path.resolve(dir));
@@ -109,7 +111,7 @@ export async function pinFolder(
     for (const d of here) s.trusted[d] = name;
     await writeFileAtomic(file, `${name}\n`, 0o644);
   });
-  return { file, setup: done.setup };
+  return { file, setup: done.setup, rehashed: done.rehashed };
 }
 
 /**
@@ -126,6 +128,8 @@ export async function unpinFolder(
   removedFile: boolean;
   /** Your setup after the change. */
   setup: Setup;
+  /** The shims' regeneration, when there was one. */
+  rehashed?: RehashResult;
 }> {
   const root = rootFrom(opts);
   const physical = await realpathOrSelf(path.resolve(dir));
@@ -145,6 +149,7 @@ export async function unpinFolder(
     changed: done.value.changed,
     removedFile: done.value.removeFile,
     setup: done.setup,
+    rehashed: done.rehashed,
   };
 }
 

@@ -1,7 +1,6 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { lstatOrUndefined } from './fsutil.ts';
+import { lstatOrUndefined, readHead } from './fsutil.ts';
 import { isValidName } from './paths.ts';
 import { sanitize } from './text.ts';
 
@@ -52,14 +51,7 @@ export async function readPin(dir: string): Promise<PinRead> {
   if (!st.isFile()) return { kind: 'invalid', file, reason: 'it is not a regular file' };
   let text: string;
   try {
-    const fh = await fs.open(file, 'r');
-    try {
-      const buf = Buffer.alloc(Math.min(st.size, PIN_READ_BYTES));
-      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-      text = buf.subarray(0, bytesRead).toString('utf8');
-    } finally {
-      await fh.close();
-    }
+    text = (await readHead(file, Math.min(st.size, PIN_READ_BYTES))).toString('utf8');
   } catch (e) {
     return { kind: 'invalid', file, reason: (e as Error).message };
   }
