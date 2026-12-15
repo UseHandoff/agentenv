@@ -1,6 +1,6 @@
 {
   "name": "@usehandoff/agentenv",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Switch between Claude Code and Codex CLI accounts automatically, per folder or per shell, without touching ~/.claude or ~/.codex.",
   "keywords": [
     "claude",

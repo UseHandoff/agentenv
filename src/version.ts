@@ -1,5 +1,5 @@
 /** Kept in step with package.json (a test checks). */
-export const VERSION = '0.3.0';
+export const VERSION = '0.3.1';
 
 /** Compares two x.y.z versions: -1, 0 or 1. */
 export function compareVersions(a: string, b: string): number {
