@@ -68,20 +68,22 @@ jobs:
       - name: Publish to npm
         run: |
           version=${GITHUB_REF_NAME#v}
-          if [ -z "$(npm view "agentenv@$version" version 2>/dev/null)" ]; then
-            npm publish "./agentenv-$version.tgz"
+          pkg="@usehandoff/agentenv"
+          tgz="usehandoff-agentenv-$version.tgz"
+          if [ -z "$(npm view "$pkg@$version" version 2>/dev/null)" ]; then
+            npm publish "./$tgz"
           else
             mkdir here npm
-            tar -xzf "agentenv-$version.tgz" -C here
-            npm pack "agentenv@$version"
-            tar -xzf "agentenv-$version.tgz" -C npm
+            tar -xzf "$tgz" -C here
+            npm pack "$pkg@$version"
+            tar -xzf "$tgz" -C npm
             diff -r here npm
           fi
 
       - name: Homebrew formula
-        run: node scripts/homebrew-formula.js agentenv-*.tgz > agentenv.rb
+        run: node scripts/homebrew-formula.js usehandoff-agentenv-*.tgz > agentenv.rb
 
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" agentenv-*.tgz agentenv.rb --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" usehandoff-agentenv-*.tgz agentenv.rb --verify-tag --generate-notes

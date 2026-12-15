@@ -7,7 +7,7 @@ A version tag publishes to npm and makes a GitHub release that carries the tarba
 
 1. Make the repository public, and turn on **Private vulnerability reporting** in its security settings (`SECURITY.md`
    points there).
-2. Check that the name is free: `npm view agentenv` should answer 404. If it's taken, the new name goes in
+2. Check that the name is free: `npm view @usehandoff/agentenv` should answer 404. If it's taken, the new name goes in
    `package.json`, the release workflow, `packaging/homebrew/agentenv.rb`, `scripts/homebrew-formula.js` and the README.
 3. Publish the first version by hand, from a clean checkout of the commit you will tag: `corepack pnpm install`,
    `corepack pnpm check`, `npm login`, `npm publish`.
@@ -33,11 +33,11 @@ shouldn't get in the way; if an install fails on it, wait a day.
 Replace "agentenv is not on npm yet. From the source folder:" and its commands with:
 
 ```sh
-npm install -g agentenv
+npm install -g @usehandoff/agentenv
 # or
 brew install usehandoff/tap/agentenv
 # or, with mise
-mise use -g npm:agentenv
+mise use -g npm:@usehandoff/agentenv
 ```
 
 ## homebrew-core, later

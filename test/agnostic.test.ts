@@ -8,7 +8,7 @@ import { REPO } from './helpers/sandbox.ts';
 /**
  * agentenv is used on its own: none of its files names an app that uses it. The only exceptions are this copy's note
  * about where it came from (UPSTREAM.md), the monorepo's tsconfig (undone on sync), the copyright holder in LICENSE and
- * package.json's author, and the addresses of the repository and its Homebrew tap.
+ * package.json's author, and the addresses of the repository, its npm package, and its Homebrew tap.
  */
 const ALLOWED = new Set(['UPSTREAM.md', 'tsconfig.json', 'LICENSE', 'test/agnostic.test.ts']);
 
@@ -31,7 +31,7 @@ describe('agentenv knows no app that uses it', () => {
       if (ALLOWED.has(f)) continue;
       const text = await fs.readFile(path.join(REPO, f), 'utf8');
       const scrubbed = (f === 'package.json' ? text.replace(/"author":\s*"[^"]*"/, '') : text).replace(
-        /\bUseHandoff\/(agentenv|homebrew-tap|tap)\b/gi, // where this repository and its Homebrew tap live
+        /\bUseHandoff\/(agentenv|homebrew-tap|tap)\b|\busehandoff-agentenv\b/gi, // repository, npm package, Homebrew tap
         '',
       );
       scrubbed.split('\n').forEach((line, i) => {

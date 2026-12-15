@@ -5,7 +5,7 @@ class Agentenv < Formula
 
   desc "Pick which Claude Code or Codex account runs, per folder or per shell"
   homepage "https://github.com/UseHandoff/agentenv"
-  url "https://registry.npmjs.org/agentenv/-/agentenv-VERSION.tgz"
+  url "https://registry.npmjs.org/@usehandoff/agentenv/-/agentenv-VERSION.tgz"
   sha256 "SHA256"
   license "MIT"
 
@@ -18,7 +18,7 @@ class Agentenv < Formula
   def install
     system "npm", "install", *std_npm_args
     # Homebrew's own Node, whatever `node` a version manager puts first on PATH.
-    rewrite_shebang detected_node_shebang, libexec/"lib/node_modules/agentenv/dist/cli.js"
+    rewrite_shebang detected_node_shebang, libexec/"lib/node_modules/@usehandoff/agentenv/dist/cli.js"
     bin.install_symlink libexec.glob("bin/*")
   end
 

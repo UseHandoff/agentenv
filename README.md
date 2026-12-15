@@ -177,7 +177,7 @@ still pick the right account.
 ## Library
 
 ```ts
-import { envFor, linkProfile, loadSetup, pinFolder, resolveProfile, toolFolder } from 'agentenv';
+import { envFor, linkProfile, loadSetup, pinFolder, resolveProfile, toolFolder } from '@usehandoff/agentenv';
 
 const root = '/Users/you/.agentenv';
 await linkProfile('side', { claude: '/Users/you/.claude-side' }, { root });

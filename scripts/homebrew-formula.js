@@ -1,12 +1,12 @@
-// Prints the Homebrew formula for a packed release. Usage: node scripts/homebrew-formula.js agentenv-<version>.tgz
+// Prints the Homebrew formula for a packed release. Usage: node scripts/homebrew-formula.js usehandoff-agentenv-<version>.tgz
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 const tarball = process.argv[2] ?? '';
-const version = /^agentenv-(\d+\.\d+\.\d+)\.tgz$/.exec(path.basename(tarball))?.[1];
+const version = /^usehandoff-agentenv-(\d+\.\d+\.\d+)\.tgz$/.exec(path.basename(tarball))?.[1];
 if (!version) {
-  console.error('usage: node scripts/homebrew-formula.js agentenv-<version>.tgz (the file npm pack makes)');
+  console.error('usage: node scripts/homebrew-formula.js usehandoff-agentenv-<version>.tgz (the file npm pack makes)');
   process.exit(2);
 }
 const sha256 = createHash('sha256').update(readFileSync(tarball)).digest('hex');

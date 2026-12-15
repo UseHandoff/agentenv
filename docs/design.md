@@ -388,7 +388,7 @@ Claude names its Keychain item from the literal `CLAUDE_CONFIG_DIR` text. So:
 
 ## 10. Library API
 
-`import { … } from "agentenv"`. Everything that touches the disk is async; nothing spawns processes; nothing mutates
+`import { … } from "@usehandoff/agentenv"`. Everything that touches the disk is async; nothing spawns processes; nothing mutates
 `process.env`. Pass `root` and `env`/`base` explicitly to keep `~/.agentenv` and `process.env` out of it.
 
 - **Reading:** `loadSetup({ root })` reads the layout (or an old `config.json`, read-only) into a `Setup`: profiles

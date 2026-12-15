@@ -1,5 +1,5 @@
 {
-  "name": "agentenv",
+  "name": "@usehandoff/agentenv",
   "version": "0.3.0",
   "description": "rbenv for AI agent accounts: pick which Claude Code or Codex account runs, per folder or per shell, without touching your normal setup.",
   "keywords": [
@@ -39,6 +39,9 @@
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "sideEffects": false,
   "engines": {
     "node": ">=22"
