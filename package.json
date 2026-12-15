@@ -1,7 +1,7 @@
 {
   "name": "@usehandoff/agentenv",
   "version": "0.3.0",
-  "description": "rbenv for AI agent accounts: pick which Claude Code or Codex account runs, per folder or per shell, without touching your normal setup.",
+  "description": "Switch between Claude Code and Codex CLI accounts automatically, per folder or per shell, without touching ~/.claude or ~/.codex.",
   "keywords": [
     "claude",
     "claude-code",
