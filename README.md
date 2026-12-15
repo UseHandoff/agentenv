@@ -1,5 +1,8 @@
 # agentenv
 
+[![CI](https://github.com/UseHandoff/agentenv/actions/workflows/ci.yml/badge.svg)](https://github.com/UseHandoff/agentenv/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/@usehandoff/agentenv)](https://www.npmjs.com/package/@usehandoff/agentenv)
+
 **Switch between Claude Code and Codex CLI accounts automatically, per folder or per shell**—without touching
 `~/.claude` or `~/.codex`.
 
@@ -194,13 +197,19 @@ agentenv keeps one spelling per folder forever: linked folders use the symlink t
 folders use their path under `~/.agentenv`, and `rename` never moves a folder on disk.
 
 Because your normal login uses the unsuffixed Keychain entry, `system` unsets `CLAUDE_CONFIG_DIR`. Moving `~/.agentenv`
-changes the spelling of its real folders and requires signing in again (linked folders are unaffected). `agentenv
-explain claude` displays the computed Keychain entry names (never reads them), and `agentenv remove` prints the
-`security delete-generic-password` commands if you want to clean them up yourself.
+changes the spelling of its real folders and requires signing in again (linked folders are unaffected).
+`agentenv explain claude` displays the computed Keychain entry names (never reads them), and `agentenv remove` prints
+the `security delete-generic-password` commands if you want to clean them up yourself.
 
 ## FAQ
 
-**Does it work in IDEs, scripts, cron, and sub-agents?** Yes, anywhere `~/.agentenv/shims` is first on `PATH`.
+**Why not just use `direnv` or shell aliases?** Shell aliases don't work in IDEs, scripts, or sub-agents and don't
+switch automatically by folder. `direnv` executes arbitrary shell code per repo (interactive shells only), doesn't strip
+conflicting `ANTHROPIC_API_KEY`, Bedrock/Vertex, or `OPENAI_API_KEY` env vars that silently override your chosen
+account, and doesn't guard macOS Keychain path spelling. `agentenv` keeps `.agentenv` as plain data (requiring explicit
+`agentenv trust` for cloned repos) and includes `doctor`, `explain`, and `status`.
+
+**Does it work in IDEs, scripts, cron, and sub-agents?** Yes—anywhere `~/.agentenv/shims` is first on `PATH`.
 
 **Which shell startup file does `agentenv init` edit?** `~/.zshrc` for zsh, `~/.config/fish/config.fish` for fish, and
 for bash: `~/.bashrc` on Linux, or the first existing file among `~/.bash_profile`, `~/.bash_login`, and `~/.profile` on
@@ -209,17 +218,11 @@ macOS (creating `~/.bash_profile` if none exist). Nothing outside the marked blo
 **My `claude` alias or shell function is overriding the shim.** Shell aliases and functions run before `PATH` lookups;
 check with `type claude`.
 
-**I edited a file in `~/.agentenv` by hand.** Run `agentenv rehash` afterwards to regenerate the shims.
-
-**Can I pin my home folder?** `~/.agentenv` is agentenv's own directory, so your home folder can't contain a `.agentenv`
+**Can I pin my home folder?** `~/.agentenv` is agentenv's own directory, so your home folder can't hold a `.agentenv`
 pin file. Use `agentenv global <name>` or `agentenv local --no-file <name>` instead.
 
-**Typing `agentenv` says it needs Node.js 22.** Only the `agentenv` CLI needs Node 22+. The shims and shell hook use
-shell builtins only, so pinned folders still pick the right account without Node.
-
-**Upgrading from an older `config.json` (0.1) setup?** It keeps working read-only and migrates automatically on the
-first change. Run `agentenv migrate --dry-run` to preview or `agentenv migrate` to convert immediately (keeping a
-`config-v1.json` backup).
+**Does every `claude` / `codex` run start Node.js?** No. Only the `agentenv` CLI requires Node 22+. The generated shims
+and shell hook use POSIX shell builtins only, so there is no Node startup overhead.
 
 **Windows?** Not supported yet—shims and symlinks require a Windows-specific format.
 

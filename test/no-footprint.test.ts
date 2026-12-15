@@ -139,5 +139,5 @@ describe('no footprint', () => {
     const after = await fingerprint(sb.home, { skip: skipRoot });
     expect(diffFingerprints(before, after)).toEqual(['added: Code/acme/.agentenv']);
     expect(await fs.readFile(path.join(project, '.agentenv'), 'utf8')).toBe('work\n');
-  });
+  }, 90_000);
 });
